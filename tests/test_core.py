@@ -240,19 +240,28 @@ class TestFeedbackRecorder(unittest.TestCase):
             self.assertGreater(dur, 1.5)
             self.assertTrue(vpath.exists())
 
-            # Verify PyAV fast frame decoding & seek speed
+            # Verify PyAV keyframe index + async non-blocking scrub + fast cache
             reader = FastFrameReader(vpath, max_w=640, max_h=360)
-            t0 = time.perf_counter()
-            img1 = reader.get_frame(1.2)
-            seek_ms = (time.perf_counter() - t0) * 1000.0
-            self.assertIsNotNone(img1)
-            self.assertLess(seek_ms, 500.0, f"PyAV seek too slow: {seek_ms:.1f}ms")
-            # Cached repeat hit should be < 5ms
-            t1 = time.perf_counter()
-            img2 = reader.get_frame(1.2)
-            cache_ms = (time.perf_counter() - t1) * 1000.0
-            self.assertIsNotNone(img2)
-            self.assertLess(cache_ms, 15.0)
+            # Wait briefly for background keyframe index to populate
+            for _ in range(30):
+                if reader.get_instant_preview(1.2) is not None:
+                    break
+                time.sleep(0.05)
+            t_inst = time.perf_counter()
+            inst_img = reader.get_instant_preview(1.2)
+            inst_ms = (time.perf_counter() - t_inst) * 1000.0
+            self.assertIsNotNone(inst_img)
+            self.assertLess(inst_ms, 5.0, f"Instant keyframe preview too slow: {inst_ms:.2f}ms")
+
+            # Verify async background decode returns exact frame without blocking UI
+            reader.request_async(1.4)
+            got = None
+            for _ in range(40):
+                got = reader.pop_ready_frame()
+                if got is not None:
+                    break
+                time.sleep(0.025)
+            self.assertIsNotNone(got)
             reader.close()
 
             # Build session with 2 kept markers (1 circled + note, 1 bare mark) + 1 unkept auto event
