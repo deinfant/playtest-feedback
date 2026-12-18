@@ -20,10 +20,10 @@ from typing import Any, Callable, Optional
 
 from PIL import Image, ImageDraw
 
-from .config import AppConfig
+from .config import AppConfig, ROOT_DIR
 from .digest import generate_digest
 from .media_processor import extract_frame, find_ffmpeg, probe_duration
-from .session_model import PlaytestSession, SessionMarker
+from .session_model import PlaytestSession, SessionMarker, generate_session_slug, sanitize_export_name
 from .tone import classify_tone
 
 log = logging.getLogger(__name__)
@@ -315,14 +315,20 @@ def _embed_chapters(mp4_path: Path, pois: list[dict[str, Any]], total_dur: float
         tmp_out.unlink(missing_ok=True)
 
 
+def default_exports_dir(cfg: AppConfig) -> Path:
+    return cfg.config_path.parent / "exports"
+
+
 def export_session(
     cfg: AppConfig,
     session: PlaytestSession,
     keep_raw_video: bool = False,
     merge_gap_sec: float = 8.0,
+    export_name: Optional[str] = None,
+    exports_root: Optional[Path] = None,
     on_progress: Optional[Callable[[int, int], None]] = None,
 ) -> tuple[list[Path], Optional[Path]]:
-    """Export ALL kept POIs into ONE auto-cropped session folder (`session.mp4` + `markers.json` + `note.md` + `frames/`).
+    """Export ALL kept POIs into ONE auto-cropped folder (`<exports_root>/<unique-name>/`).
 
     Returns ([export_dir], digest_path).
     """
@@ -330,14 +336,18 @@ def export_session(
     if not kept:
         return [], None
 
-    session.inbox_dir.mkdir(parents=True, exist_ok=True)
-    ts_name = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    export_dir = session.inbox_dir / ts_name
-    suffix = 1
+    target_root = exports_root or session.inbox_dir or default_exports_dir(cfg)
+    target_root.mkdir(parents=True, exist_ok=True)
+
+    raw_name = export_name or session.export_name or generate_session_slug(target_root)
+    folder_name = sanitize_export_name(raw_name)
+    export_dir = target_root / folder_name
+    suffix = 2
     while export_dir.exists():
-        export_dir = session.inbox_dir / f"{ts_name}_{suffix}"
+        export_dir = target_root / f"{folder_name}-{suffix}"
         suffix += 1
     export_dir.mkdir(parents=True, exist_ok=True)
+    session.export_name = export_dir.name
     frames_dir = export_dir / "frames"
     frames_dir.mkdir(parents=True, exist_ok=True)
 
@@ -505,7 +515,7 @@ def export_session(
     if on_progress:
         on_progress(len(kept) + 2, len(kept) + 2)
 
-    digest_path = generate_digest(session.inbox_dir, only_unread=False)
+    digest_path = generate_digest(target_root, only_unread=False)
 
     session.exported = True
     session.save()

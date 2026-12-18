@@ -1,4 +1,4 @@
-"""Ultra-fast post-session Timeline Review & Circle UI powered by PyAV in-process decoding."""
+"""Ultra-fast post-session Timeline Review & Circle UI with draggable docking and PyAV instant scrub."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import collections
 import logging
 import os
 import threading
-import time
 import tkinter as tk
 from pathlib import Path
 from typing import Callable, Optional
@@ -15,9 +14,8 @@ import av
 from PIL import Image, ImageTk
 
 from .config import AppConfig
-from .session_exporter import compute_merged_poi_segments, export_session
-from .session_model import PlaytestSession, SessionMarker
-from .window_router import save_learned_mapping
+from .session_exporter import compute_merged_poi_segments, default_exports_dir, export_session
+from .session_model import PlaytestSession, SessionMarker, generate_session_slug, sanitize_export_name
 
 log = logging.getLogger(__name__)
 
@@ -37,7 +35,7 @@ class FastFrameReader:
       dragging the timeline NEVER blocks the Tk UI thread.
     """
 
-    def __init__(self, video_path: Path, max_w: int = 960, max_h: int = 540, cache_size: int = 96) -> None:
+    def __init__(self, video_path: Path, max_w: int = 1600, max_h: int = 900, cache_size: int = 96) -> None:
         self.video_path = video_path
         self.max_w = max_w
         self.max_h = max_h
@@ -53,9 +51,8 @@ class FastFrameReader:
         self._last_pts_sec = -999.0
         self._frame_iter = None
         self.duration_sec = 0.0
-        self.video_size = (max_w, max_h)
+        self.video_size = (1280, 720)
 
-        # Latest-target-wins background decode queue (never blocks UI!)
         self._req_cond = threading.Condition()
         self._pending_t: Optional[float] = None
         self._latest_ready: Optional[tuple[float, Image.Image]] = None
@@ -98,7 +95,9 @@ class FastFrameReader:
             cctx.thread_type = "AUTO"
             cctx.skip_frame = "NONKEY"
             tb = float(st.time_base)
-            # Cap at ~240 keyframes in RAM (~1 per second up to 4 min; stride evenly for longer videos)
+            # Keep keyframes compact (max 1280x720) so RAM stays light & scaling is instant
+            kw = min(self.video_size[0], 1280)
+            kh = max(1, int(round(kw * self.video_size[1] / float(self.video_size[0]))))
             stride_sec = max(1.0, self.duration_sec / 240.0) if self.duration_sec > 240.0 else 1.0
             next_keep = 0.0
             for frame in c.decode(st):
@@ -108,7 +107,9 @@ class FastFrameReader:
                 if f_sec + 0.15 < next_keep:
                     continue
                 next_keep = f_sec + stride_sec
-                img = self._to_preview(frame)
+                img = frame.to_image()
+                if img.size != (kw, kh):
+                    img = img.resize((kw, kh), Image.Resampling.BILINEAR)
                 sec_key = int(round(f_sec))
                 with self._kf_lock:
                     self._keyframes[sec_key] = img
@@ -172,7 +173,7 @@ class FastFrameReader:
         if self._container is None or self._stream is None:
             return None
         t = max(0.0, min(self.duration_sec if self.duration_sec > 0 else time_sec, time_sec))
-        bucket = int(round(t * 10))  # 0.1s cache resolution
+        bucket = int(round(t * 10))
 
         with self._lock:
             if use_cache and bucket in self._cache:
@@ -180,7 +181,6 @@ class FastFrameReader:
                 return self._cache[bucket]
 
             try:
-                # If stepping slightly forward (< 1.2s), avoid seeking — sequential decode is ~2-5ms!
                 need_seek = (self._frame_iter is None) or (t < self._last_pts_sec) or ((t - self._last_pts_sec) > 1.2)
                 if need_seek:
                     target_pts = int(t / self._time_base)
@@ -209,7 +209,6 @@ class FastFrameReader:
                 return None
 
     def prefetch_times(self, times: list[float]) -> None:
-        """Warm cache in background so clicking any marker is instantaneous (< 5ms)."""
         for t in times:
             if self._stop_bg.is_set() or self._container is None:
                 break
@@ -247,23 +246,27 @@ def open_timeline_review(
     on_exported: Optional[Callable[[list[Path], Optional[Path]], None]] = None,
     on_closed: Optional[Callable[[], None]] = None,
 ) -> tk.Toplevel | tk.Tk:
-    """Open the fast post-session Timeline Review window (inside `parent` Tk root or standalone)."""
+    """Open the resizable, zero-deadspace Timeline Review window."""
     standalone = parent is None
     win: tk.Tk | tk.Toplevel = tk.Tk() if standalone else tk.Toplevel(parent)
-    win.title(f"Timeline Review — {session.project_name} ({session.session_id})")
+
+    exports_root = default_exports_dir(cfg)
+    if not session.export_name:
+        session.export_name = generate_session_slug(exports_root)
+        session.save()
+
+    win.title(f"Timeline Review — {session.export_name}")
     win.configure(bg="#11141a")
 
     screen_w = win.winfo_screenwidth()
     screen_h = win.winfo_screenheight()
-    win_w = min(1320, int(screen_w * 0.90))
-    win_h = min(840, int(screen_h * 0.88))
-    px = max(10, (screen_w - win_w) // 2)
-    py = max(10, (screen_h - win_h) // 2)
-    win.geometry(f"{win_w}x{win_h}+{px}+{py}")
+    win.geometry(f"{int(screen_w * 0.94)}x{int(screen_h * 0.90)}+{int(screen_w * 0.03)}+{int(screen_h * 0.04)}")
+    try:
+        win.state("zoomed")
+    except Exception:
+        pass
 
-    preview_max_w = max(560, win_w - 390)
-    preview_max_h = max(320, win_h - 240)
-    reader = FastFrameReader(session.video_path, max_w=preview_max_w, max_h=preview_max_h)
+    reader = FastFrameReader(session.video_path, max_w=1600, max_h=900)
     if reader.duration_sec > 0 and session.duration_sec <= 0:
         session.duration_sec = reader.duration_sec
     elif reader.duration_sec > 0:
@@ -271,7 +274,6 @@ def open_timeline_review(
     session.clamp_markers_to_duration()
     total_dur = max(1.0, session.duration_sec)
 
-    # Background prefetch all marker frames for instant clicking
     if session.markers:
         threading.Thread(
             target=reader.prefetch_times,
@@ -284,9 +286,11 @@ def open_timeline_review(
         "selected_idx": 0 if session.markers else -1,
         "playing": False,
         "play_after_id": None,
-        "scrub_after_id": None,
         "photo_ref": None,
-        "last_img_id": None,
+        "raw_img": None,
+        "last_render_key": None,
+        # Active fitted video rect inside video_canvas: (offset_x, offset_y, draw_w, draw_h)
+        "disp_rect": (0, 0, 640, 360),
         "drawing": False,
         "cur_stroke": [],
         "stroke_canvas_ids": [],
@@ -294,104 +298,112 @@ def open_timeline_review(
         "syncing_ui": False,
         "exporting": False,
     }
+    closed_flag = {"closed": False}
 
-    cw, ch = reader.video_size
-
-    # --- Top Bar ---
-    topbar = tk.Frame(win, bg="#181c24", padx=14, pady=8)
+    # --- Compact Top Bar (Session Name + Copy + Quick Status) ---
+    topbar = tk.Frame(win, bg="#181c24", padx=10, pady=5)
     topbar.pack(fill="x")
+
     tk.Label(
         topbar,
-        text=f"Playtest Timeline • {_fmt_mmss(total_dur)}",
-        fg="#f0f4f8",
+        text="Session Name:",
+        fg="#94a3b8",
         bg="#181c24",
-        font=("Segoe UI", 11, "bold"),
+        font=("Segoe UI", 9, "bold"),
     ).pack(side="left")
 
-    # Project selector so unmatched Roblox places can be aimed at any project inbox in 1 click
-    project_choices: dict[str, tuple[Optional[Path], Path]] = {
-        session.project_name: (session.project_root, session.inbox_dir)
-    }
-    for rule in cfg.projects:
-        project_choices[rule.name] = (rule.path, rule.path / cfg.general.inbox_subpath)
-    if cfg.general.projects_root.exists():
-        for folder in sorted(cfg.general.projects_root.iterdir()):
-            if folder.is_dir() and not folder.name.startswith(".") and folder.name.lower() != "feedback":
-                project_choices.setdefault(folder.name, (folder, folder / cfg.general.inbox_subpath))
+    name_var = tk.StringVar(value=session.export_name)
+    name_entry = tk.Entry(
+        topbar,
+        textvariable=name_var,
+        bg="#101319",
+        fg="#00e5ff",
+        insertbackground="#ffffff",
+        font=("Consolas", 10, "bold"),
+        relief="flat",
+        width=24,
+        highlightbackground="#2c3648",
+        highlightthickness=1,
+    )
+    name_entry.pack(side="left", padx=(6, 4), ipady=2)
 
-    tk.Label(topbar, text="  Project:", fg="#94a3b8", bg="#181c24", font=("Segoe UI", 9)).pack(side="left", padx=(10, 4))
-    proj_var = tk.StringVar(value=session.project_name)
+    def copy_session_name() -> None:
+        val = sanitize_export_name(name_var.get())
+        win.clipboard_clear()
+        win.clipboard_append(val)
+        status_lbl.config(text=f"Copied '{val}' — tell Claude: /feedback {val}")
 
-    def on_project_change(new_name: str) -> None:
-        root_p, inbox_p = project_choices[new_name]
-        session.project_name = new_name
-        session.project_root = root_p
-        session.inbox_dir = inbox_p
-        session.save()
-        save_learned_mapping(session.window_title, new_name, root_p)
-        status_lbl.config(text=f"Remembered '{session.window_title[:28]}' -> {new_name}")
-
-    proj_menu = tk.OptionMenu(topbar, proj_var, *sorted(project_choices.keys()), command=on_project_change)
-    proj_menu.config(
+    tk.Button(
+        topbar,
+        text="Copy Name",
+        command=copy_session_name,
         bg="#222834",
-        fg="#f0f4f8",
+        fg="#e2e8f0",
         activebackground="#323b4d",
-        activeforeground="#ffffff",
-        highlightthickness=0,
         relief="flat",
         font=("Segoe UI", 8, "bold"),
-    )
-    proj_menu["menu"].config(bg="#1d222c", fg="#f0f4f8")
-    proj_menu.pack(side="left")
+        padx=8,
+        pady=3,
+        cursor="hand2",
+    ).pack(side="left", padx=(0, 10))
+
+    tk.Label(
+        topbar,
+        text=f"Duration: {_fmt_mmss(total_dur)}",
+        fg="#cbd5e1",
+        bg="#181c24",
+        font=("Consolas", 9),
+    ).pack(side="left")
 
     status_lbl = tk.Label(
         topbar,
-        text="Cyan bars = speech synced to footage • Green ticks = manual pins • Drag frame to circle",
+        text="Drag the divider to resize panes • Drag on video to circle • Cyan = speech",
         fg="#94a3b8",
         bg="#181c24",
         font=("Segoe UI", 8),
     )
     status_lbl.pack(side="right")
 
-    # --- Main Split: Left (Video + Timeline) | Right (Pins + Editor) ---
-    body = tk.Frame(win, bg="#11141a", padx=10, pady=8)
-    body.pack(fill="both", expand=True)
+    # --- Main Draggable Horizontal Split Pane (Zero deadspace!) ---
+    main_pane = tk.PanedWindow(
+        win,
+        orient="horizontal",
+        bg="#2b3344",
+        sashwidth=6,
+        sashpad=1,
+        sashrelief="flat",
+        opaqueresize=True,
+        bd=0,
+    )
+    main_pane.pack(fill="both", expand=True)
 
-    left = tk.Frame(body, bg="#11141a")
-    left.pack(side="left", fill="both", expand=True, padx=(0, 10))
+    left = tk.Frame(main_pane, bg="#11141a", padx=4, pady=4)
+    right_wrap = tk.Frame(main_pane, bg="#161a22")
+    main_pane.add(left, minsize=460, stretch="always")
+    main_pane.add(right_wrap, minsize=250, width=330, stretch="never")
 
-    right = tk.Frame(body, bg="#161a22", width=350, padx=10, pady=10)
-    right.pack(side="right", fill="y")
-    right.pack_propagate(False)
-
-    # --- Video + Circle Canvas ---
-    canvas_wrap = tk.Frame(left, bg="#090b0f", highlightbackground="#293140", highlightthickness=1)
-    canvas_wrap.pack(pady=(0, 6))
-    video_canvas = tk.Canvas(canvas_wrap, width=cw, height=ch, bg="#090b0f", highlightthickness=0, cursor="crosshair")
-    video_canvas.pack()
+    # --- Left Pane: Full-bleed Resizable Video Canvas + Synced Caption + Timeline + Transport ---
+    video_canvas = tk.Canvas(left, bg="#080a0e", highlightthickness=1, highlightbackground="#252d3b", cursor="crosshair")
+    video_canvas.pack(fill="both", expand=True, pady=(0, 4))
     img_item = video_canvas.create_image(0, 0, anchor="nw")
 
-    # Live synced caption bar: always shows what you were saying at the current footage timestamp!
     caption_bar = tk.Label(
         left,
-        text="💬 (no speech at this timestamp)",
+        text="💬 (scrub over any cyan bar to read matching speech)",
         fg="#cbd5e1",
         bg="#161b24",
         font=("Segoe UI", 9),
         anchor="w",
-        padx=10,
-        pady=5,
-        wraplength=max(480, cw - 20),
+        padx=8,
+        pady=4,
         justify="left",
     )
-    caption_bar.pack(fill="x", pady=(0, 6))
+    caption_bar.pack(fill="x", pady=(0, 4))
 
-    # --- Timeline Bar Canvas ---
-    tl_h = 54
+    tl_h = 52
     tl_canvas = tk.Canvas(left, height=tl_h, bg="#181c24", highlightbackground="#2c3444", highlightthickness=1, cursor="hand2")
-    tl_canvas.pack(fill="x", pady=(0, 6))
+    tl_canvas.pack(fill="x", pady=(0, 4))
 
-    # --- Transport + Quick Action Row ---
     tbar = tk.Frame(left, bg="#11141a")
     tbar.pack(fill="x")
 
@@ -403,19 +415,47 @@ def open_timeline_review(
         relief="flat",
         bd=0,
         font=("Segoe UI", 8, "bold"),
-        padx=8,
-        pady=5,
+        padx=7,
+        pady=4,
         cursor="hand2",
     )
 
-    time_lbl = tk.Label(tbar, text="00:00.0 / 00:00.0", fg="#00e5ff", bg="#11141a", font=("Consolas", 10, "bold"))
-    time_lbl.pack(side="left", padx=(0, 8))
+    time_lbl = tk.Label(tbar, text="00:00.0 / 00:00.0", fg="#00e5ff", bg="#11141a", font=("Consolas", 9, "bold"))
+    time_lbl.pack(side="left", padx=(0, 6))
+
+    # --- Right Pane: Draggable Vertical Split (Pins List TOP | Editor & Export BOTTOM) ---
+    right_pane = tk.PanedWindow(
+        right_wrap,
+        orient="vertical",
+        bg="#2b3344",
+        sashwidth=5,
+        sashpad=1,
+        sashrelief="flat",
+        opaqueresize=True,
+        bd=0,
+    )
+    right_pane.pack(fill="both", expand=True)
+
+    pins_panel = tk.Frame(right_pane, bg="#161a22", padx=8, pady=6)
+    editor_panel = tk.Frame(right_pane, bg="#161a22", padx=8, pady=6)
+    right_pane.add(pins_panel, minsize=120, stretch="always")
+    right_pane.add(editor_panel, minsize=250, stretch="never")
 
     def get_selected() -> Optional[SessionMarker]:
         idx = state["selected_idx"]
         if 0 <= idx < len(session.markers):
             return session.markers[idx]
         return None
+
+    def compute_disp_rect(img_w: int, img_h: int) -> tuple[int, int, int, int]:
+        cw = max(64, video_canvas.winfo_width())
+        ch = max(64, video_canvas.winfo_height())
+        scale = min(cw / float(img_w), ch / float(img_h))
+        dw = max(1, int(round(img_w * scale)))
+        dh = max(1, int(round(img_h * scale)))
+        ox = (cw - dw) // 2
+        oy = (ch - dh) // 2
+        return ox, oy, dw, dh
 
     def redraw_strokes() -> None:
         for ids in state["stroke_canvas_ids"]:
@@ -425,18 +465,50 @@ def open_timeline_review(
         m = get_selected()
         if m is None or not m.strokes:
             return
-        # Show strokes when near the marker's circled focus frame (within 0.35s)
         if abs(state["current_t"] - m.focus_time_sec) > 0.35:
             return
+        ox, oy, dw, dh = state["disp_rect"]
         for st in m.strokes:
             ids = []
             for i in range(1, len(st)):
-                x0, y0 = st[i - 1][0] * cw, st[i - 1][1] * ch
-                x1, y1 = st[i][0] * cw, st[i][1] * ch
+                x0, y0 = ox + st[i - 1][0] * dw, oy + st[i - 1][1] * dh
+                x1, y1 = ox + st[i][0] * dw, oy + st[i][1] * dh
                 ids.append(
                     video_canvas.create_line(x0, y0, x1, y1, fill="#ff3344", width=4, capstyle=tk.ROUND, smooth=True)
                 )
             state["stroke_canvas_ids"].append(ids)
+
+    def _apply_preview_image(img: Optional[Image.Image], force: bool = False) -> None:
+        if img is None:
+            return
+        state["raw_img"] = img
+        ox, oy, dw, dh = compute_disp_rect(img.width, img.height)
+        render_key = (id(img), dw, dh)
+        if not force and render_key == state["last_render_key"]:
+            return
+        state["last_render_key"] = render_key
+        state["disp_rect"] = (ox, oy, dw, dh)
+        disp = img if (img.width == dw and img.height == dh) else img.resize((dw, dh), Image.Resampling.BILINEAR)
+        photo = ImageTk.PhotoImage(disp)
+        video_canvas.coords(img_item, ox, oy)
+        video_canvas.itemconfig(img_item, image=photo)
+        state["photo_ref"] = photo
+        redraw_strokes()
+
+    resize_after_id = {"id": None}
+
+    def on_video_canvas_resize(ev) -> None:
+        caption_bar.config(wraplength=max(240, ev.width - 16))
+        if state["raw_img"] is None:
+            return
+        if resize_after_id["id"] is not None:
+            try:
+                win.after_cancel(resize_after_id["id"])
+            except Exception:
+                pass
+        resize_after_id["id"] = win.after(20, lambda: _apply_preview_image(state["raw_img"], force=True))
+
+    video_canvas.bind("<Configure>", on_video_canvas_resize)
 
     def redraw_timeline() -> None:
         tl_canvas.delete("all")
@@ -447,40 +519,31 @@ def open_timeline_review(
         def t_to_x(t: float) -> float:
             return pad + (max(0.0, min(total_dur, t)) / total_dur) * usable
 
-        # Base track (dark = dead time that will be auto-cropped out)
+        # Base track (dark = dead time auto-cropped out)
         tl_canvas.create_rectangle(pad, 20, w - pad, 34, fill="#1e2430", outline="")
 
-        # Highlight ALL merged POI segments that will remain in the single exported session.mp4
+        # Highlight ALL merged POI segments remaining in the exported single session.mp4
         for seg in compute_merged_poi_segments(session.markers, total_dur):
             sx0 = t_to_x(seg.orig_start_sec)
             sx1 = max(sx0 + 3, t_to_x(seg.orig_end_sec))
-            tl_canvas.create_rectangle(sx0, 16, sx1, 38, fill="#19332a", outline="#245c44", width=1)
+            tl_canvas.create_rectangle(sx0, 15, sx1, 39, fill="#19332a", outline="#245c44", width=1)
 
-        # Selected marker clip export window highlight
         sel = get_selected()
         if sel is not None:
             x0 = t_to_x(sel.clip_start_sec)
             x1 = t_to_x(sel.clip_end_sec)
-            tl_canvas.create_rectangle(x0, 13, max(x0 + 3, x1), 41, fill="", outline="#2ecc71", width=2)
+            tl_canvas.create_rectangle(x0, 12, max(x0 + 3, x1), 42, fill="", outline="#2ecc71", width=2)
 
-        # Draw speech spans first (cyan commentary bars aligned to the exact footage!)
+        # Speech spans (cyan commentary bars)
         for idx, m in enumerate(session.markers):
             is_sel = idx == state["selected_idx"]
             if m.source == "voice" and (m.speech_end_sec - m.speech_start_sec) > 0.25:
                 sx0 = t_to_x(m.speech_start_sec)
                 sx1 = max(sx0 + 4, t_to_x(m.speech_end_sec))
                 fill = "#00e5ff" if (is_sel and m.keep) else ("#0b8ca3" if m.keep else "#324854")
-                tl_canvas.create_rectangle(
-                    sx0,
-                    22,
-                    sx1,
-                    32,
-                    fill=fill,
-                    outline="#ffffff" if is_sel else "",
-                    width=1,
-                )
+                tl_canvas.create_rectangle(sx0, 22, sx1, 32, fill=fill, outline="#ffffff" if is_sel else "", width=1)
 
-        # Draw pinpoint markers on top (manual pins = green, auto Studio events = amber, voice focus = cyan dot)
+        # Pinpoint ticks (manual green pins, amber Studio events, selected voice focus)
         for idx, m in enumerate(session.markers):
             mx = t_to_x(m.focus_time_sec)
             is_sel = idx == state["selected_idx"]
@@ -492,7 +555,7 @@ def open_timeline_review(
                 color = "#2ecc71" if m.keep else "#3d5563"
             r = 6 if is_sel else 4
             if m.source != "voice" or is_sel:
-                tl_canvas.create_line(mx, 8, mx, 46, fill=color, width=2 if is_sel else 1)
+                tl_canvas.create_line(mx, 8, mx, 45, fill=color, width=2 if is_sel else 1)
                 tl_canvas.create_oval(
                     mx - r, 27 - r, mx + r, 27 + r, fill=color, outline="#ffffff" if is_sel else "#11141a", width=1
                 )
@@ -503,7 +566,6 @@ def open_timeline_review(
         tl_canvas.create_polygon(cx - 5, 3, cx + 5, 3, cx, 10, fill="#ffffff")
 
     def update_live_caption_for_time(t: float) -> None:
-        # Show the spoken segment covering timestamp `t` (with 0.4s grace window)
         matched: Optional[SessionMarker] = None
         for m in session.markers:
             if m.source == "voice" and m.text:
@@ -525,17 +587,6 @@ def open_timeline_review(
             else:
                 caption_bar.config(text="💬 (silent moment — scrub over any cyan bar to read matching speech)", fg="#64748b", bg="#161b24")
 
-    def _apply_preview_image(img: Optional[Image.Image]) -> None:
-        if img is None:
-            return
-        img_id = id(img)
-        if img_id == state["last_img_id"]:
-            return
-        state["last_img_id"] = img_id
-        photo = ImageTk.PhotoImage(img)
-        video_canvas.itemconfig(img_item, image=photo)
-        state["photo_ref"] = photo
-
     def render_frame_now(t: float) -> None:
         t = max(0.0, min(total_dur, t))
         state["current_t"] = t
@@ -543,7 +594,6 @@ def open_timeline_review(
         update_live_caption_for_time(t)
         redraw_strokes()
         redraw_timeline()
-        # Show instant cached/keyframe preview right away (<1ms), then refine exact frame async!
         instant = reader.get_instant_preview(t)
         if instant is not None:
             _apply_preview_image(instant)
@@ -555,17 +605,11 @@ def open_timeline_review(
         time_lbl.config(text=f"{_fmt_mmss(t)} / {_fmt_mmss(total_dur)}")
         update_live_caption_for_time(t)
         redraw_timeline()
-        # Instant 0.1ms keyframe preview while dragging — UI thread NEVER stalls!
         instant = reader.get_instant_preview(t)
         if instant is not None:
             _apply_preview_image(instant)
-        if dragging:
-            redraw_strokes()
-            # Still queue background exact decode if user slows down while holding mouse
-            reader.request_async(t)
-        else:
-            redraw_strokes()
-            reader.request_async(t)
+        redraw_strokes()
+        reader.request_async(t)
 
     def poll_async_frames() -> None:
         if closed_flag["closed"]:
@@ -573,7 +617,6 @@ def open_timeline_review(
         ready = reader.pop_ready_frame()
         if ready is not None:
             decoded_t, img = ready
-            # Only swap if this decoded frame matches where the playhead still is (within 0.6s)
             if abs(decoded_t - state["current_t"]) <= 0.65:
                 _apply_preview_image(img)
         win.after(16, poll_async_frames)
@@ -612,7 +655,6 @@ def open_timeline_review(
         stop_playback()
         seek_to(state["current_t"] + delta)
 
-    # Timeline click/drag scrubbing (ultra-responsive 60fps keyframe scrub + exact frame on release!)
     def on_tl_interact(ev, dragging: bool = False) -> None:
         stop_playback()
         w = max(100, tl_canvas.winfo_width())
@@ -621,13 +663,11 @@ def open_timeline_review(
         frac = max(0.0, min(1.0, (ev.x - pad) / float(usable)))
         t = frac * total_dur
         if not dragging:
-            # 1. Snap to a nearby pinpoint marker if clicked within ~9 pixels
             for idx, m in enumerate(session.markers):
                 mx = pad + (m.focus_time_sec / total_dur) * usable
                 if abs(ev.x - mx) <= 9:
                     select_marker(idx)
                     return
-            # 2. Or select the speech span clicked inside [speech_start .. speech_end] (keeping exact clicked time!)
             for idx, m in enumerate(session.markers):
                 if m.source == "voice" and m.speech_start_sec <= t <= m.speech_end_sec:
                     state["selected_idx"] = idx
@@ -640,7 +680,6 @@ def open_timeline_review(
         seek_to(t, dragging=dragging)
 
     def on_tl_release(_ev) -> None:
-        # Guarantee crisp exact-frame decode where the drag stopped
         reader.request_async(state["current_t"])
 
     tl_canvas.bind("<Button-1>", lambda e: on_tl_interact(e, dragging=False))
@@ -662,8 +701,8 @@ def open_timeline_review(
         t = state["current_t"]
         m = SessionMarker.create(
             time_sec=t,
-            pre_roll_sec=cfg.general.pre_roll_sec,
-            post_roll_sec=cfg.general.post_roll_sec,
+            pre_roll_sec=min(cfg.general.pre_roll_sec, 10.0),
+            post_roll_sec=min(cfg.general.post_roll_sec, 4.0),
             source="timeline",
             text="",
             keep=True,
@@ -682,6 +721,7 @@ def open_timeline_review(
         m.clip_start_sec = round(min(state["current_t"], m.clip_end_sec - 0.5), 2)
         session.save()
         update_clip_label()
+        refresh_marker_list(keep_selection=True)
         redraw_timeline()
 
     def set_clip_out() -> None:
@@ -691,6 +731,7 @@ def open_timeline_review(
         m.clip_end_sec = round(max(state["current_t"], m.clip_start_sec + 0.5), 2)
         session.save()
         update_clip_label()
+        refresh_marker_list(keep_selection=True)
         redraw_timeline()
 
     tk.Button(
@@ -703,20 +744,25 @@ def open_timeline_review(
         relief="flat",
         font=("Segoe UI", 8, "bold"),
         padx=10,
-        pady=5,
+        pady=4,
         cursor="hand2",
     ).pack(side="right", padx=(4, 0))
     tk.Button(tbar, text="Set Out", command=set_clip_out, **btn_kw).pack(side="right", padx=2)
     tk.Button(tbar, text="Set In", command=set_clip_in, **btn_kw).pack(side="right", padx=2)
 
-    # --- Drawing Circles Directly on the Video Frame ---
+    # --- Drawing Circles Directly on the Resizable Video Canvas ---
+    def canvas_to_norm(x: float, y: float) -> tuple[float, float]:
+        ox, oy, dw, dh = state["disp_rect"]
+        nx = max(0.0, min(1.0, (x - ox) / float(max(1, dw))))
+        ny = max(0.0, min(1.0, (y - oy) / float(max(1, dh))))
+        return nx, ny
+
     def ensure_marker_for_draw() -> SessionMarker:
         m = get_selected()
         if m is None:
             add_pin_here()
             m = get_selected()
             assert m is not None
-        # Anchor marker focus frame to the exact frame you're circling!
         if abs(state["current_t"] - m.focus_time_sec) > 0.35:
             m.focus_time_sec = round(state["current_t"], 3)
             m.strokes.clear()
@@ -728,18 +774,26 @@ def open_timeline_review(
     def on_draw_down(ev) -> None:
         stop_playback()
         ensure_marker_for_draw()
+        nx, ny = canvas_to_norm(ev.x, ev.y)
         state["drawing"] = True
-        state["cur_stroke"] = [[max(0.0, min(1.0, ev.x / float(cw))), max(0.0, min(1.0, ev.y / float(ch)))]]
+        state["cur_stroke"] = [[nx, ny]]
         state["cur_stroke_ids"] = []
 
     def on_draw_drag(ev) -> None:
         if not state["drawing"] or not state["cur_stroke"]:
             return
-        nx = max(0.0, min(1.0, ev.x / float(cw)))
-        ny = max(0.0, min(1.0, ev.y / float(ch)))
+        nx, ny = canvas_to_norm(ev.x, ev.y)
+        ox, oy, dw, dh = state["disp_rect"]
         lx, ly = state["cur_stroke"][-1]
         lid = video_canvas.create_line(
-            lx * cw, ly * ch, nx * cw, ny * ch, fill="#ff3344", width=4, capstyle=tk.ROUND, smooth=True
+            ox + lx * dw,
+            oy + ly * dh,
+            ox + nx * dw,
+            oy + ny * dh,
+            fill="#ff3344",
+            width=4,
+            capstyle=tk.ROUND,
+            smooth=True,
         )
         state["cur_stroke_ids"].append(lid)
         state["cur_stroke"].append([nx, ny])
@@ -754,7 +808,7 @@ def open_timeline_review(
             m.strokes.append(state["cur_stroke"])
             state["stroke_canvas_ids"].append(state["cur_stroke_ids"])
             session.save()
-            refresh_marker_list()
+            refresh_marker_list(keep_selection=True)
         state["cur_stroke"] = []
         state["cur_stroke_ids"] = []
 
@@ -767,7 +821,7 @@ def open_timeline_review(
             for lid in state["stroke_canvas_ids"].pop():
                 video_canvas.delete(lid)
         session.save()
-        refresh_marker_list()
+        refresh_marker_list(keep_selection=True)
 
     def clear_strokes() -> None:
         m = get_selected()
@@ -776,18 +830,18 @@ def open_timeline_review(
         m.strokes.clear()
         redraw_strokes()
         session.save()
-        refresh_marker_list()
+        refresh_marker_list(keep_selection=True)
 
     video_canvas.bind("<ButtonPress-1>", on_draw_down)
     video_canvas.bind("<B1-Motion>", on_draw_drag)
     video_canvas.bind("<ButtonRelease-1>", on_draw_up)
     video_canvas.bind("<Button-3>", undo_stroke)
 
-    # --- Right Panel: Marker List + Editor ---
-    tk.Label(right, text="Pinned Moments", fg="#f0f4f8", bg="#161a22", font=("Segoe UI", 10, "bold")).pack(anchor="w")
+    # --- Right Top Panel: Pinned Moments List ---
+    tk.Label(pins_panel, text="Points of Interest", fg="#f0f4f8", bg="#161a22", font=("Segoe UI", 9, "bold")).pack(anchor="w")
 
-    list_frame = tk.Frame(right, bg="#161a22")
-    list_frame.pack(fill="both", expand=True, pady=(4, 8))
+    list_frame = tk.Frame(pins_panel, bg="#161a22")
+    list_frame.pack(fill="both", expand=True, pady=(3, 0))
 
     marker_lb = tk.Listbox(
         list_frame,
@@ -806,18 +860,18 @@ def open_timeline_review(
     marker_lb.pack(side="left", fill="both", expand=True)
     sb.pack(side="right", fill="y")
 
-    # Selected pin details
-    clip_lbl = tk.Label(right, text="Clip: --", fg="#94a3b8", bg="#161a22", font=("Segoe UI", 8))
-    clip_lbl.pack(anchor="w", pady=(0, 4))
+    # --- Right Bottom Panel: Editor + Export ---
+    clip_lbl = tk.Label(editor_panel, text="Clip: --", fg="#94a3b8", bg="#161a22", font=("Segoe UI", 8))
+    clip_lbl.pack(anchor="w", pady=(0, 3))
 
     state_info_lbl = tk.Label(
-        right, text="", fg="#7dd3fc", bg="#161a22", font=("Segoe UI", 8), justify="left", wraplength=325
+        editor_panel, text="", fg="#7dd3fc", bg="#161a22", font=("Segoe UI", 8), justify="left", wraplength=300
     )
-    state_info_lbl.pack(anchor="w", pady=(0, 6))
+    state_info_lbl.pack(anchor="w", pady=(0, 4))
 
-    tk.Label(right, text="Feedback Note", fg="#cbd5e1", bg="#161a22", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+    tk.Label(editor_panel, text="Feedback Note", fg="#cbd5e1", bg="#161a22", font=("Segoe UI", 9, "bold")).pack(anchor="w")
     note_box = tk.Text(
-        right,
+        editor_panel,
         height=4,
         bg="#1e232e",
         fg="#f8fafc",
@@ -825,14 +879,13 @@ def open_timeline_review(
         font=("Segoe UI", 9),
         relief="flat",
         padx=7,
-        pady=6,
+        pady=5,
         wrap="word",
     )
-    note_box.pack(fill="x", pady=(3, 6))
+    note_box.pack(fill="both", expand=True, pady=(3, 6))
 
-    # Tone selector
-    tone_row = tk.Frame(right, bg="#161a22")
-    tone_row.pack(fill="x", pady=(0, 6))
+    tone_row = tk.Frame(editor_panel, bg="#161a22")
+    tone_row.pack(fill="x", pady=(0, 5))
     tone_var = tk.StringVar(value="auto")
 
     def on_tone_change() -> None:
@@ -857,15 +910,14 @@ def open_timeline_review(
             activeforeground="#ffffff",
             relief="flat",
             bd=0,
-            padx=8,
+            padx=7,
             pady=3,
             font=("Segoe UI", 8, "bold"),
             cursor="hand2",
         ).pack(side="left", padx=2)
 
-    # Pin actions row
-    pin_act = tk.Frame(right, bg="#161a22")
-    pin_act.pack(fill="x", pady=(0, 8))
+    pin_act = tk.Frame(editor_panel, bg="#161a22")
+    pin_act.pack(fill="x", pady=(0, 6))
     keep_var = tk.BooleanVar(value=True)
 
     def on_keep_toggle() -> None:
@@ -874,12 +926,12 @@ def open_timeline_review(
             return
         m.keep = bool(keep_var.get())
         session.save()
-        refresh_marker_list()
+        refresh_marker_list(keep_selection=True)
         redraw_timeline()
 
     tk.Checkbutton(
         pin_act,
-        text="Include in export",
+        text="Include",
         variable=keep_var,
         command=on_keep_toggle,
         bg="#161a22",
@@ -905,7 +957,7 @@ def open_timeline_review(
             redraw_strokes()
             redraw_timeline()
 
-    tk.Button(pin_act, text="Delete Pin", command=delete_selected, bg="#3b1f26", fg="#fca5a5", relief="flat", font=("Segoe UI", 8, "bold"), padx=8, pady=3, cursor="hand2").pack(side="right")
+    tk.Button(pin_act, text="Delete", command=delete_selected, bg="#3b1f26", fg="#fca5a5", relief="flat", font=("Segoe UI", 8, "bold"), padx=7, pady=3, cursor="hand2").pack(side="right")
     tk.Button(pin_act, text="Clear Circle", command=clear_strokes, bg="#232936", fg="#cbd5e1", relief="flat", font=("Segoe UI", 8), padx=7, pady=3, cursor="hand2").pack(side="right", padx=(0, 4))
 
     def on_note_key(_ev=None) -> None:
@@ -921,11 +973,10 @@ def open_timeline_review(
 
     note_box.bind("<KeyRelease>", on_note_key)
 
-    # Export bottom section
     open_folder_var = tk.BooleanVar(value=True)
     tk.Checkbutton(
-        right,
-        text="Open inbox folder after export",
+        editor_panel,
+        text="Open exported folder & copy name",
         variable=open_folder_var,
         bg="#161a22",
         fg="#cbd5e1",
@@ -933,11 +984,11 @@ def open_timeline_review(
         activebackground="#161a22",
         activeforeground="#ffffff",
         font=("Segoe UI", 8),
-    ).pack(anchor="w", pady=(2, 0))
+    ).pack(anchor="w")
 
     keep_raw_var = tk.BooleanVar(value=False)
     tk.Checkbutton(
-        right,
+        editor_panel,
         text="Keep raw full-session video after export",
         variable=keep_raw_var,
         bg="#161a22",
@@ -949,14 +1000,14 @@ def open_timeline_review(
     ).pack(anchor="w", pady=(0, 6))
 
     export_btn = tk.Button(
-        right,
-        text="Export Kept Items -> Inbox",
+        editor_panel,
+        text="Export 1 Clip -> exports/",
         bg="#2ecc71",
         fg="#08100c",
         activebackground="#44e085",
         relief="flat",
-        font=("Segoe UI", 10, "bold"),
-        pady=8,
+        font=("Segoe UI", 9, "bold"),
+        pady=7,
         cursor="hand2",
     )
     export_btn.pack(fill="x")
@@ -964,11 +1015,11 @@ def open_timeline_review(
     def update_clip_label() -> None:
         m = get_selected()
         if m is None:
-            clip_lbl.config(text="Clip: (no pin selected — click '+ Pin Here' or drag to circle)")
+            clip_lbl.config(text="Clip: (no pin — click '+ Pin Here' or drag on video)")
             return
         dur = max(0.0, m.clip_end_sec - m.clip_start_sec)
         clip_lbl.config(
-            text=f"Clip: {_fmt_mmss(m.clip_start_sec)} -> {_fmt_mmss(m.clip_end_sec)} ({dur:.1f}s) | Frame: {_fmt_mmss(m.focus_time_sec)}"
+            text=f"Window: {_fmt_mmss(m.clip_start_sec)} -> {_fmt_mmss(m.clip_end_sec)} ({dur:.1f}s) | Frame: {_fmt_mmss(m.focus_time_sec)}"
         )
 
     def refresh_marker_list(keep_selection: bool = False) -> None:
@@ -986,14 +1037,14 @@ def open_timeline_review(
                 tag = "[voice]"
             else:
                 tag = "[pin]"
-            snippet = m.text[:28] if m.text else "(click to describe)"
+            snippet = m.text[:26] if m.text else "(click to describe)"
             marker_lb.insert("end", f"{chk} {_fmt_mmss(m.focus_time_sec)} {tag}{circ} {snippet}")
         if keep_selection and 0 <= prev_idx < len(session.markers):
             marker_lb.selection_set(prev_idx)
         segs = compute_merged_poi_segments(session.markers, total_dur)
         est_dur = sum(max(0.0, sg.orig_end_sec - sg.orig_start_sec) for sg in segs)
         export_btn.config(
-            text=f"Export 1 Clip ({kept_n} POIs, ~{int(round(est_dur))}s) -> Inbox",
+            text=f"Export 1 Clip ({kept_n} POIs, ~{int(round(est_dur))}s)",
             state="normal" if (kept_n > 0 and not state["exporting"]) else "disabled",
         )
 
@@ -1044,11 +1095,12 @@ def open_timeline_review(
             return
         state["exporting"] = True
         stop_playback()
+        chosen_name = sanitize_export_name(name_var.get())
+        session.export_name = chosen_name
         export_btn.config(state="disabled", text="Exporting...")
-        status_lbl.config(text="Cutting clips & building digest...")
+        status_lbl.config(text=f"Cropping & stitching '{chosen_name}'...")
         keep_raw = bool(keep_raw_var.get())
 
-        # Close PyAV file handle BEFORE export deletes raw .mkv (Windows file lock!)
         reader.close()
 
         def worker():
@@ -1056,11 +1108,24 @@ def open_timeline_review(
                 def prog(done: int, total: int):
                     win.after(0, lambda: export_btn.config(text=f"Exporting {done}/{total}..."))
 
-                dirs, dig = export_session(cfg, session, keep_raw_video=keep_raw, on_progress=prog)
+                dirs, dig = export_session(
+                    cfg,
+                    session,
+                    keep_raw_video=keep_raw,
+                    export_name=chosen_name,
+                    exports_root=exports_root,
+                    on_progress=prog,
+                )
 
                 def finish_ok():
-                    out_target = dirs[0] if dirs else session.inbox_dir
-                    status_lbl.config(text=f"Exported single clip -> {out_target}")
+                    out_target = dirs[0] if dirs else exports_root
+                    final_name = out_target.name if dirs else chosen_name
+                    try:
+                        win.clipboard_clear()
+                        win.clipboard_append(final_name)
+                    except Exception:
+                        pass
+                    status_lbl.config(text=f"Exported '{final_name}' (copied!) -> {out_target}")
                     if open_folder_var.get() and out_target.exists():
                         try:
                             os.startfile(str(out_target))  # type: ignore[attr-defined]
@@ -1079,7 +1144,7 @@ def open_timeline_review(
 
                 def finish_err():
                     state["exporting"] = False
-                    export_btn.config(state="normal", text="Retry Export -> Inbox")
+                    export_btn.config(state="normal", text="Retry Export")
                     status_lbl.config(text=f"Export error: {exc}")
 
                 win.after(0, finish_err)
@@ -1088,13 +1153,12 @@ def open_timeline_review(
 
     export_btn.config(command=do_export)
 
-    closed_flag = {"closed": False}
-
     def close_window() -> None:
         if closed_flag["closed"]:
             return
         closed_flag["closed"] = True
         stop_playback()
+        session.export_name = sanitize_export_name(name_var.get())
         session.save()
         reader.close()
         try:
@@ -1109,7 +1173,7 @@ def open_timeline_review(
 
     win.protocol("WM_DELETE_WINDOW", close_window)
     win.bind("<Control-z>", undo_stroke)
-    win.bind("<space>", lambda e: None if e.widget == note_box else toggle_playback())
+    win.bind("<space>", lambda e: None if e.widget in (note_box, name_entry) else toggle_playback())
 
     refresh_marker_list()
     win.after(16, poll_async_frames)

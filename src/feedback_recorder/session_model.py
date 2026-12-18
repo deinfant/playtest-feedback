@@ -3,11 +3,45 @@
 from __future__ import annotations
 
 import json
+import random
+import re
 import uuid
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional
+
+_ADJECTIVES = [
+    "amber", "ash", "azure", "bold", "bright", "calm", "cedar", "cinder",
+    "cobalt", "coral", "crisp", "dawn", "dusk", "ember", "frost", "gilded",
+    "glint", "hazel", "iron", "ivory", "jade", "lunar", "mist", "moss",
+    "neon", "nova", "obsidian", "ochre", "onyx", "opal", "pine", "prism",
+    "quartz", "ruby", "sage", "silver", "slate", "solar", "spark", "steel",
+    "storm", "swift", "teal", "velvet", "vivid", "wild",
+]
+_NOUNS = [
+    "anvil", "arrow", "badger", "beacon", "blade", "brook", "canyon", "cliff",
+    "comet", "crane", "crest", "crow", "drift", "eagle", "falcon", "fern",
+    "flame", "flint", "forge", "fox", "gale", "grove", "hawk", "heron",
+    "hound", "kestrel", "lance", "lantern", "lynx", "marsh", "mesa", "owl",
+    "peak", "pike", "raven", "ridge", "river", "shard", "shield", "spire",
+    "stag", "stone", "talon", "thorn", "tide", "trail", "vale", "viper", "wolf",
+]
+
+
+def generate_session_slug(existing_dir: Optional[Path] = None) -> str:
+    """Generate a short, memorable, chronologically sortable unique name (e.g. 1218_amber-fox)."""
+    prefix = datetime.now().strftime("%m%d")
+    for _ in range(40):
+        slug = f"{prefix}_{random.choice(_ADJECTIVES)}-{random.choice(_NOUNS)}"
+        if existing_dir is None or not (existing_dir / slug).exists():
+            return slug
+    return f"{prefix}_{uuid.uuid4().hex[:6]}"
+
+
+def sanitize_export_name(name: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9._-]+", "-", name.strip()).strip("-.")
+    return cleaned or generate_session_slug()
 
 
 @dataclass
@@ -83,6 +117,7 @@ class PlaytestSession:
     started_at: str
     duration_sec: float = 0.0
     video_mode: str = ""
+    export_name: str = ""
     exported: bool = False
     markers: list[SessionMarker] = field(default_factory=list)
 
@@ -104,6 +139,7 @@ class PlaytestSession:
             "started_at": self.started_at,
             "duration_sec": round(self.duration_sec, 3),
             "video_mode": self.video_mode,
+            "export_name": self.export_name,
             "exported": self.exported,
             "markers": [asdict(m) for m in self.markers],
         }
@@ -136,6 +172,7 @@ class PlaytestSession:
             started_at=data.get("started_at", ""),
             duration_sec=float(data.get("duration_sec", 0.0)),
             video_mode=data.get("video_mode", ""),
+            export_name=data.get("export_name", ""),
             exported=bool(data.get("exported", False)),
             markers=markers,
         )

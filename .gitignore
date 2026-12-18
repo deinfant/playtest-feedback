@@ -11,6 +11,7 @@ BRIEF.md
 roblox/WanderjahreFeedbackReporter.luau
 inbox/
 sessions/
+exports/
 *.log
 *.mp4
 *.mkv

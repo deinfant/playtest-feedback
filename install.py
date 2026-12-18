@@ -48,8 +48,10 @@ def install_claude_skill() -> Path:
     dest_dir = Path.home() / ".claude" / "skills" / "feedback"
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / "SKILL.md"
-    shutil.copy2(src, dest)
-    print(f"[Claude Skill]  Installed -> {dest}")
+    exports_path = (ROOT / "exports").as_posix()
+    txt = src.read_text(encoding="utf-8").replace("<EXPORTS_DIR>", exports_path)
+    dest.write_text(txt, encoding="utf-8")
+    print(f"[Claude Skill]  Installed -> {dest} (exports={exports_path})")
     return dest
 
 

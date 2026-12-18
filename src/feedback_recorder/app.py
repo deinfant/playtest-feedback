@@ -19,7 +19,7 @@ from .config import AppConfig, load_config
 from .overlay_ui import StatusOverlay
 from .ram_guard import MemorySnapshot, RamGuard
 from .roblox_state import RobloxTelemetryServer, collect_project_state
-from .session_model import PlaytestSession, SessionMarker
+from .session_model import PlaytestSession, SessionMarker, generate_session_slug
 from .session_recorder import ContinuousMicWriter, SessionRecorder
 from .voice_trigger import LocalTranscriber, Utterance, VoiceTriggerListener
 from .window_router import RoutedProject, route_project
@@ -157,6 +157,11 @@ class FeedbackApp:
         root.mkdir(parents=True, exist_ok=True)
         return root
 
+    def _exports_root(self) -> Path:
+        root = self.cfg.config_path.parent / "exports"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
     def start(self) -> None:
         log.info("Starting Playtest Feedback Recorder (Session + Timeline Review mode)...")
         self.overlay.start()
@@ -220,17 +225,13 @@ class FeedbackApp:
                 elapsed = max(0.0, time.time() - self._session_started_epoch)
                 kept_pins = sum(1 for m in sess.markers if m.keep)
                 self.overlay.set_session_status(True, _fmt_timer(elapsed), kept_pins)
-                # Dynamically lock onto the real project if started from desktop before switching to Studio
-                if sess.project_name == "unmatched":
+                # Record active Studio window title once focused if launched from desktop
+                if not sess.window_title:
                     cand = route_project(self.cfg)
-                    if cand.name != "unmatched":
-                        sess.project_name = cand.name
-                        sess.project_root = cand.root_path
-                        sess.inbox_dir = cand.inbox_dir
-                        sess.matched_by = cand.matched_by
+                    if cand.window.title:
                         sess.window_title = cand.window.title
+                        sess.project_name = cand.name
                         sess.save()
-                        log.info("Auto-locked session project -> %s", cand.name)
             else:
                 self.overlay.set_session_status(False, "Ready", 0)
 
@@ -297,11 +298,12 @@ class FeedbackApp:
                 mic_wav_path=mic_wav_path,
                 project_name=proj.name,
                 project_root=proj.root_path,
-                inbox_dir=proj.inbox_dir,
+                inbox_dir=self._exports_root(),
                 matched_by=proj.matched_by,
                 window_title=proj.window.title,
                 started_at=now_dt.isoformat(timespec="seconds"),
                 video_mode=video_mode,
+                export_name=generate_session_slug(self._exports_root()),
             )
             sess.save()
             self._session = sess
@@ -374,7 +376,8 @@ class FeedbackApp:
                 self.overlay.set_live_caption("", style="clear")
 
         def on_exported(dirs: list[Path], _dig: Optional[Path]) -> None:
-            self.overlay.flash_filed(f"Exported {len(dirs)} items -> {sess.project_name}", show_circle_btn=False)
+            name = dirs[0].name if dirs else sess.export_name
+            self.overlay.flash_filed(f"Exported '{name}' (name copied!)", show_circle_btn=False)
 
         self.overlay.open_timeline_review_window(self.cfg, sess, on_exported=on_exported)
 
@@ -592,7 +595,7 @@ class FeedbackApp:
             self._tray.update_menu()
 
     def _open_current_inbox(self) -> None:
-        target = self._session.inbox_dir if self._session else route_project(self.cfg).inbox_dir
+        target = self._exports_root()
         target.mkdir(parents=True, exist_ok=True)
         os.startfile(str(target))  # type: ignore[attr-defined]
 
