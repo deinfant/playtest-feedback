@@ -6,6 +6,7 @@ __pycache__/
 
 # Personal config, private brief & local captured feedback
 config.toml
+learned_projects.json
 BRIEF.md
 roblox/WanderjahreFeedbackReporter.luau
 inbox/

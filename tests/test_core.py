@@ -280,9 +280,9 @@ class TestFeedbackRecorder(unittest.TestCase):
                 video_mode=mode,
             )
             m1 = SessionMarker.create(
-                time_sec=1.5,
-                pre_roll_sec=1.2,
-                post_roll_sec=1.0,
+                time_sec=1.2,
+                pre_roll_sec=1.0,
+                post_roll_sec=0.8,
                 source="voice",
                 text="the hitbox on this bridge feels off",
                 tone="problem",
@@ -290,7 +290,7 @@ class TestFeedbackRecorder(unittest.TestCase):
                 state={"roblox": {"JourneyStop": "Riverford", "Health": "80/100"}},
             )
             m1.strokes = [[[0.3, 0.3], [0.5, 0.3], [0.5, 0.5], [0.3, 0.5], [0.3, 0.3]]]
-            m2 = SessionMarker.create(time_sec=2.0, pre_roll_sec=1.0, post_roll_sec=0.8, source="button", text="", keep=True)
+            m2 = SessionMarker.create(time_sec=2.0, pre_roll_sec=0.8, post_roll_sec=0.8, source="button", text="", keep=True)
             m3 = SessionMarker.create(time_sec=0.8, source="auto_event", text="stop_changed", keep=False, event_label="stop_changed")
             sess.add_marker(m1)
             sess.add_marker(m2)
@@ -302,21 +302,25 @@ class TestFeedbackRecorder(unittest.TestCase):
             reloaded = PlaytestSession.load(sdir)
             self.assertEqual(len(reloaded.markers), 3)
 
-            # Fast parallel export + auto cleanup of raw MKV
+            # Single-clip auto-cropped export + auto cleanup of raw MKV
             t_exp = time.perf_counter()
             dirs, dig = export_session(load_config(ROOT / "config.example.toml"), reloaded, keep_raw_video=False)
             exp_ms = (time.perf_counter() - t_exp) * 1000.0
-            self.assertEqual(len(dirs), 2)
+            self.assertEqual(len(dirs), 1)
             self.assertIsNotNone(dig)
             self.assertTrue(dig.exists())
             self.assertFalse(vpath.exists())  # raw session.mkv cleaned up after export
             self.assertFalse(mpath.exists())  # raw mic.wav cleaned up after export
-            # Verify first exported item has clip.mp4 with audio + focus frame + rendered annotated.png
-            first_dir = dirs[0]
-            self.assertTrue((first_dir / "clip.mp4").exists())
-            self.assertTrue(_has_audio_stream(first_dir / "clip.mp4"))
-            self.assertTrue((first_dir / "frames" / "00_focus.jpg").exists())
-            self.assertTrue((first_dir / "frames" / "annotated.png").exists())
+            # Verify single exported session folder has session.mp4 + audio + markers.json + note.md + annotated frame
+            out_dir = dirs[0]
+            self.assertTrue((out_dir / "session.mp4").exists())
+            self.assertTrue(_has_audio_stream(out_dir / "session.mp4"))
+            self.assertTrue((out_dir / "markers.json").exists())
+            self.assertTrue((out_dir / "note.md").exists())
+            manifest = json.loads((out_dir / "markers.json").read_text(encoding="utf-8"))
+            self.assertEqual(len(manifest["pois"]), 2)
+            self.assertTrue(any((out_dir / "frames").glob("*_focus.jpg")))
+            self.assertTrue(any((out_dir / "frames").glob("*_annotated.png")))
             self.assertLess(exp_ms, 5000.0, f"Export took too long: {exp_ms:.0f}ms")
 
     def test_end_to_end_item_filing_clip_frames_and_digest(self):

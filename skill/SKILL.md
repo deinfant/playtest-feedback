@@ -1,47 +1,47 @@
 ---
 name: feedback
-description: Review unread playtest feedback items (clips, transcripts, deictic frames, circle annotations, and Roblox game state) from the current project's feedback/inbox folder, group repeats, propose actions vs open questions, and mark reviewed items as read.
+description: Review unread playtest feedback sessions (auto-cropped single session.mp4 with POIs, notes, circled frames, and Roblox game state) from the current project's feedback/inbox folder, group repeats, propose actions vs open questions, and mark reviewed items as read.
 ---
 
 # /feedback — Playtest Feedback Review Workflow
 
-Use this skill whenever the user invokes `/feedback` or asks to review playtest feedback items.
+Use this skill whenever the user invokes `/feedback` or asks to review playtest feedback.
 
-## 1. Locate the project's inbox
+## 1. Locate unread sessions
 
-1. Check `<current-project>/feedback/digest.md` first (if present) for a grouped overview of the latest playtest session.
-2. Scan `<current-project>/feedback/inbox/` for timestamped item folders (`YYYY-MM-DD_HH-MM-SS/`).
-3. An item is **unread** if it does **not** contain a `.read` marker file.
-   - If the user asks to review all items (or a specific timestamp), include read ones too; otherwise focus on unread items.
+1. Check `<current-project>/feedback/digest.md` first (if present) for a grouped overview of all POIs.
+2. Scan `<current-project>/feedback/inbox/` for timestamped session folders (`YYYY-MM-DD_HH-MM-SS/`).
+3. A folder is **unread** if it does **not** contain a `.read` marker file.
    - Also check `<feedback-repo>/inbox/_unmatched/` if the current project's inbox has nothing new.
 
-## 2. Inspect each unread item efficiently
+## 2. Inspect each unread session folder
 
-For each unread item folder:
-1. Read `note.md` first (fast skim: timestamp, tone, transcript, Roblox state summary, and frame list).
-2. Read `state.json` if there are recent game events, logs, or position/stop details relevant to the complaint (e.g., "why did I die there?").
+Each session folder contains ONE auto-cropped highlight clip (`session.mp4`, with all dead time removed and MP4 chapters at each POI), plus `note.md`, `markers.json`, and numbered `frames/`:
+
+1. Read `note.md` first — gives every POI in chronological order with its exact timestamp inside `session.mp4`, cut jump notes, tone, transcript/note, Roblox game state summary, and frame filenames.
+2. Read `markers.json` if you need detailed Roblox logs, recent 60s events, or exact segment cut boundaries.
 3. Inspect key images in `frames/`:
-   - **Always** view `frames/annotated.png` if it exists (the owner circled something!).
-   - View `frames/00_speech_start.jpg` and any deictic frames (`01_this_*.jpg`, `02_here_*.jpg`, `03_look_*.jpg`) when the transcript points at something visual.
-4. **When words + frames aren't enough** (motion, timing, animation feel, combat hit-reg, audio):
-   - Open or send `clip.mp4` to a video-capable model (e.g. Codex / GPT-6.3 Astra) along with the transcript and `speech_start_in_clip_sec` from `transcript.json` so it focuses right on the moment.
+   - **Always** view any `*_annotated.png` (the owner drew a red circle pointing right at the issue!).
+   - View `*_focus.jpg` for visual POIs.
+4. **When frames + words aren't enough** (animation timing, combat feel, hit-reg, motion):
+   - Send `session.mp4` (already auto-cropped to ONLY POI footage!) along with the POI timestamps from `note.md` to a video-capable model (e.g. Codex / GPT-6.3 Astra).
 
 ## 3. Present a crisp, grouped action plan (ask before building)
 
-Group duplicate or related items (by stop/system and tone). Keep it concise and structured:
+Group duplicate or related POIs (by stop/system and tone). Keep it concise:
 
-1. **Praise / What to Keep (`[praise]`):** briefly note what felt great so future edits don't break it.
+1. **Praise / What to Keep (`[praise]`):** briefly note what felt great so future edits preserve it.
 2. **Clear Fixes (will do once confirmed):** table mapping:
-   - **Item(s) & Location** (ID, stop/area)
-   - **What you said** (short quote + what the frame/state showed)
+   - **POI & Timestamp** (e.g. `POI 1 @ 00:10.0`, stop/area)
+   - **What you said** (short quote + what the circled frame/state showed)
    - **What I'll do** (concrete fix)
-3. **Open Design Questions (need your call):** anything that changes rules of play, scope, or tradeoffs — state a **recommended option** first.
-4. **Silent Marks (`[silent]`):** show the frame/timestamp and ask what felt off there.
+3. **Open Design Questions (need your call):** anything that changes rules of play, scope, or tradeoffs — put a **recommended option** first.
+4. **Bare Pins (`[silent]`):** show the frame/timestamp and ask what felt off there.
 
-## 4. Mark items as read
+## 4. Mark reviewed sessions as read
 
 After presenting the review (or once the user confirms triage):
-- Create an empty `.read` file inside each reviewed item directory (`<item_dir>/.read`).
+- Create an empty `.read` file inside each reviewed session folder (`<session_dir>/.read`).
 - Update `- **Status:** \`unread\`` to `- **Status:** \`read\`` in `note.md`.
 - Regenerate the digest if helpful:
   ```powershell

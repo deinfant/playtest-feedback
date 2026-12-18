@@ -4,16 +4,53 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes
+import json
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Optional
 
 import psutil
 
-from .config import AppConfig, ProjectRule
+from .config import AppConfig, ProjectRule, ROOT_DIR
 
 
 user32 = ctypes.windll.user32
+LEARNED_MAP_PATH = ROOT_DIR / "learned_projects.json"
+
+
+def normalize_window_pattern(window_title: str) -> str:
+    """Extract a clean matchable place/app title (e.g. strips ' - Roblox Studio')."""
+    t = window_title.strip()
+    t = re.sub(r"\s*-\s*Roblox Studio.*$", "", t, flags=re.I).strip()
+    return t
+
+
+def load_learned_mappings() -> dict[str, dict[str, str]]:
+    if not LEARNED_MAP_PATH.exists():
+        return {}
+    try:
+        data = json.loads(LEARNED_MAP_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_learned_mapping(window_title: str, project_name: str, project_root: Optional[Path]) -> None:
+    """Remember window_title -> project_name so future playtests auto-route with zero config editing."""
+    pat = normalize_window_pattern(window_title)
+    if not pat or len(pat) < 3 or project_name == "unmatched" or project_root is None:
+        return
+    data = load_learned_mappings()
+    data[pat.lower()] = {
+        "pattern": pat,
+        "name": project_name,
+        "path": str(project_root),
+    }
+    try:
+        LEARNED_MAP_PATH.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except Exception:
+        pass
 
 
 @dataclass
@@ -130,6 +167,21 @@ def route_project(
             if pat and pat.lower() in title_lower:
                 return _from_rule(cfg, rule, f"window:{pat}", win)
 
+    # 1b. Auto-learned mappings saved when the user picked a project in Timeline Review
+    learned = load_learned_mappings()
+    for key_lower, entry in learned.items():
+        if key_lower and key_lower in title_lower:
+            p_path = Path(entry["path"])
+            if p_path.exists():
+                return RoutedProject(
+                    name=entry["name"],
+                    root_path=p_path,
+                    inbox_dir=p_path / cfg.general.inbox_subpath,
+                    state_script="",
+                    matched_by=f"learned:{entry.get('pattern', key_lower)}",
+                    window=win,
+                )
+
     # 2. Auto-discover sibling folders under projects_root (e.g. ~/projects/<folder>)
     if title_lower and cfg.general.projects_root.exists():
         for folder in sorted(cfg.general.projects_root.iterdir()):
@@ -155,6 +207,18 @@ def route_project(
                     for pat in rule.window_patterns:
                         if pat and pat.lower() in vis_lower:
                             return _from_rule(cfg, rule, f"open_studio:{pat}", win)
+                for key_lower, entry in learned.items():
+                    if key_lower and key_lower in vis_lower:
+                        p_path = Path(entry["path"])
+                        if p_path.exists():
+                            return RoutedProject(
+                                name=entry["name"],
+                                root_path=p_path,
+                                inbox_dir=p_path / cfg.general.inbox_subpath,
+                                state_script="",
+                                matched_by=f"open_studio_learned:{entry.get('pattern', key_lower)}",
+                                window=win,
+                            )
 
     # 4. Fallback inbox
     return RoutedProject(

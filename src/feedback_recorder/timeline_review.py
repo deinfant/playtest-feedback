@@ -15,8 +15,9 @@ import av
 from PIL import Image, ImageTk
 
 from .config import AppConfig
-from .session_exporter import export_session
+from .session_exporter import compute_merged_poi_segments, export_session
 from .session_model import PlaytestSession, SessionMarker
+from .window_router import save_learned_mapping
 
 log = logging.getLogger(__name__)
 
@@ -327,7 +328,8 @@ def open_timeline_review(
         session.project_root = root_p
         session.inbox_dir = inbox_p
         session.save()
-        status_lbl.config(text=f"Export target -> {inbox_p}")
+        save_learned_mapping(session.window_title, new_name, root_p)
+        status_lbl.config(text=f"Remembered '{session.window_title[:28]}' -> {new_name}")
 
     proj_menu = tk.OptionMenu(topbar, proj_var, *sorted(project_choices.keys()), command=on_project_change)
     proj_menu.config(
@@ -445,15 +447,21 @@ def open_timeline_review(
         def t_to_x(t: float) -> float:
             return pad + (max(0.0, min(total_dur, t)) / total_dur) * usable
 
-        # Base track
-        tl_canvas.create_rectangle(pad, 20, w - pad, 34, fill="#242b38", outline="")
+        # Base track (dark = dead time that will be auto-cropped out)
+        tl_canvas.create_rectangle(pad, 20, w - pad, 34, fill="#1e2430", outline="")
+
+        # Highlight ALL merged POI segments that will remain in the single exported session.mp4
+        for seg in compute_merged_poi_segments(session.markers, total_dur):
+            sx0 = t_to_x(seg.orig_start_sec)
+            sx1 = max(sx0 + 3, t_to_x(seg.orig_end_sec))
+            tl_canvas.create_rectangle(sx0, 16, sx1, 38, fill="#19332a", outline="#245c44", width=1)
 
         # Selected marker clip export window highlight
         sel = get_selected()
         if sel is not None:
             x0 = t_to_x(sel.clip_start_sec)
             x1 = t_to_x(sel.clip_end_sec)
-            tl_canvas.create_rectangle(x0, 14, max(x0 + 3, x1), 40, fill="#1a3d33", outline="#2ecc71", width=1)
+            tl_canvas.create_rectangle(x0, 13, max(x0 + 3, x1), 41, fill="", outline="#2ecc71", width=2)
 
         # Draw speech spans first (cyan commentary bars aligned to the exact footage!)
         for idx, m in enumerate(session.markers):
@@ -982,8 +990,10 @@ def open_timeline_review(
             marker_lb.insert("end", f"{chk} {_fmt_mmss(m.focus_time_sec)} {tag}{circ} {snippet}")
         if keep_selection and 0 <= prev_idx < len(session.markers):
             marker_lb.selection_set(prev_idx)
+        segs = compute_merged_poi_segments(session.markers, total_dur)
+        est_dur = sum(max(0.0, sg.orig_end_sec - sg.orig_start_sec) for sg in segs)
         export_btn.config(
-            text=f"Export {kept_n} Item{'s' if kept_n != 1 else ''} -> Inbox",
+            text=f"Export 1 Clip ({kept_n} POIs, ~{int(round(est_dur))}s) -> Inbox",
             state="normal" if (kept_n > 0 and not state["exporting"]) else "disabled",
         )
 
@@ -1049,10 +1059,11 @@ def open_timeline_review(
                 dirs, dig = export_session(cfg, session, keep_raw_video=keep_raw, on_progress=prog)
 
                 def finish_ok():
-                    status_lbl.config(text=f"Exported {len(dirs)} items -> {session.inbox_dir}")
-                    if open_folder_var.get() and session.inbox_dir.exists():
+                    out_target = dirs[0] if dirs else session.inbox_dir
+                    status_lbl.config(text=f"Exported single clip -> {out_target}")
+                    if open_folder_var.get() and out_target.exists():
                         try:
-                            os.startfile(str(session.inbox_dir))  # type: ignore[attr-defined]
+                            os.startfile(str(out_target))  # type: ignore[attr-defined]
                         except Exception:
                             pass
                     if on_exported:
