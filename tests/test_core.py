@@ -23,6 +23,10 @@ from feedback_recorder.item_filer import append_annotation_to_note, file_feedbac
 from feedback_recorder.media_processor import WordTimestamp, _has_audio_stream, find_ffmpeg, probe_duration  # noqa: E402
 from feedback_recorder.ram_guard import get_memory_snapshot  # noqa: E402
 from feedback_recorder.roblox_state import RobloxTelemetryServer, collect_project_state  # noqa: E402
+from feedback_recorder.session_exporter import export_session  # noqa: E402
+from feedback_recorder.session_model import PlaytestSession, SessionMarker  # noqa: E402
+from feedback_recorder.session_recorder import ContinuousMicWriter, SessionRecorder  # noqa: E402
+from feedback_recorder.timeline_review import FastFrameReader  # noqa: E402
 from feedback_recorder.tone import classify_tone  # noqa: E402
 from feedback_recorder.voice_trigger import StreamingSileroVAD, TranscriptResult, write_wav  # noqa: E402
 from feedback_recorder.window_router import RoutedProject, WindowInfo, route_project  # noqa: E402
@@ -210,6 +214,101 @@ class TestFeedbackRecorder(unittest.TestCase):
         finally:
             buf.shutdown()
             self.assertFalse(buf.is_replay_buffer_active())
+
+    def test_session_record_pyav_fast_seek_and_parallel_export(self):
+        rcfg = RecorderConfig(backend="ffmpeg", fps=30, encoder="auto")
+        rec = SessionRecorder(rcfg)
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            sdir = tmp / "session_test"
+            vpath = sdir / "session.mkv"
+            mpath = sdir / "mic.wav"
+            inbox = tmp / "proj" / "feedback" / "inbox"
+
+            mw = ContinuousMicWriter(mpath, sample_rate=16000)
+            mw.open()
+            mode = rec.start(vpath)
+            self.assertTrue(rec.is_recording)
+            # Record ~3 seconds of live desktop + synthetic mic tone
+            tone_chunk = (0.15 * np.sin(2 * np.pi * 440 * np.linspace(0, 0.1, 1600))).astype(np.float32)
+            for _ in range(30):
+                mw.write_chunk(tone_chunk)
+                time.sleep(0.1)
+            mw.close()
+            dur = rec.stop()
+            self.assertFalse(rec.is_recording)
+            self.assertGreater(dur, 1.5)
+            self.assertTrue(vpath.exists())
+
+            # Verify PyAV fast frame decoding & seek speed
+            reader = FastFrameReader(vpath, max_w=640, max_h=360)
+            t0 = time.perf_counter()
+            img1 = reader.get_frame(1.2)
+            seek_ms = (time.perf_counter() - t0) * 1000.0
+            self.assertIsNotNone(img1)
+            self.assertLess(seek_ms, 500.0, f"PyAV seek too slow: {seek_ms:.1f}ms")
+            # Cached repeat hit should be < 5ms
+            t1 = time.perf_counter()
+            img2 = reader.get_frame(1.2)
+            cache_ms = (time.perf_counter() - t1) * 1000.0
+            self.assertIsNotNone(img2)
+            self.assertLess(cache_ms, 15.0)
+            reader.close()
+
+            # Build session with 2 kept markers (1 circled + note, 1 bare mark) + 1 unkept auto event
+            sess = PlaytestSession(
+                session_id="2026-12-18_23-10-00",
+                session_dir=sdir,
+                video_path=vpath,
+                mic_wav_path=mpath,
+                project_name="proj",
+                project_root=tmp / "proj",
+                inbox_dir=inbox,
+                matched_by="window:proj",
+                window_title="proj - Roblox Studio",
+                started_at="2026-12-18T23:10:00",
+                duration_sec=dur,
+                video_mode=mode,
+            )
+            m1 = SessionMarker.create(
+                time_sec=1.5,
+                pre_roll_sec=1.2,
+                post_roll_sec=1.0,
+                source="voice",
+                text="the hitbox on this bridge feels off",
+                tone="problem",
+                keep=True,
+                state={"roblox": {"JourneyStop": "Riverford", "Health": "80/100"}},
+            )
+            m1.strokes = [[[0.3, 0.3], [0.5, 0.3], [0.5, 0.5], [0.3, 0.5], [0.3, 0.3]]]
+            m2 = SessionMarker.create(time_sec=2.0, pre_roll_sec=1.0, post_roll_sec=0.8, source="button", text="", keep=True)
+            m3 = SessionMarker.create(time_sec=0.8, source="auto_event", text="stop_changed", keep=False, event_label="stop_changed")
+            sess.add_marker(m1)
+            sess.add_marker(m2)
+            sess.add_marker(m3)
+            sess.clamp_markers_to_duration()
+            sess.save()
+
+            # Round-trip load from session.json
+            reloaded = PlaytestSession.load(sdir)
+            self.assertEqual(len(reloaded.markers), 3)
+
+            # Fast parallel export + auto cleanup of raw MKV
+            t_exp = time.perf_counter()
+            dirs, dig = export_session(load_config(ROOT / "config.example.toml"), reloaded, keep_raw_video=False)
+            exp_ms = (time.perf_counter() - t_exp) * 1000.0
+            self.assertEqual(len(dirs), 2)
+            self.assertIsNotNone(dig)
+            self.assertTrue(dig.exists())
+            self.assertFalse(vpath.exists())  # raw session.mkv cleaned up after export
+            self.assertFalse(mpath.exists())  # raw mic.wav cleaned up after export
+            # Verify first exported item has clip.mp4 with audio + focus frame + rendered annotated.png
+            first_dir = dirs[0]
+            self.assertTrue((first_dir / "clip.mp4").exists())
+            self.assertTrue(_has_audio_stream(first_dir / "clip.mp4"))
+            self.assertTrue((first_dir / "frames" / "00_focus.jpg").exists())
+            self.assertTrue((first_dir / "frames" / "annotated.png").exists())
+            self.assertLess(exp_ms, 5000.0, f"Export took too long: {exp_ms:.0f}ms")
 
     def test_end_to_end_item_filing_clip_frames_and_digest(self):
         cfg = load_config(ROOT / "config.toml")

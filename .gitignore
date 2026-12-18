@@ -9,6 +9,7 @@ config.toml
 BRIEF.md
 roblox/WanderjahreFeedbackReporter.luau
 inbox/
+sessions/
 *.log
 *.mp4
 *.mkv

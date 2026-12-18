@@ -1,12 +1,11 @@
 """CLI entry point for the Playtest Feedback Recorder.
 
 Usage:
-    python feedback.py                 # Start tray app + status dot in playtest mode
-    python feedback.py run --disarmed  # Start tray app disarmed (toggle with Ctrl+Alt+P)
-    python feedback.py check           # Diagnose OBS, ffmpeg, GPU, mic, RAM, and config
-    python feedback.py mark            # One-shot silent mark from OBS replay buffer (MVP)
-    python feedback.py digest          # Generate digest.md for a project inbox
-    python feedback.py annotate [dir]  # Circle-annotate the latest (or specified) item
+    python feedback.py                   # Start playtest session recorder + corner pill
+    python feedback.py run --disarmed    # Start idle (click '▶ Playtest' when ready)
+    python feedback.py review [dir]      # Reopen Timeline Review for latest (or specified) session
+    python feedback.py check             # Diagnose FFmpeg, PyAV, GPU, VAD, mic, RAM, and config
+    python feedback.py digest            # Generate digest.md for a project inbox
 """
 
 from __future__ import annotations
@@ -29,6 +28,8 @@ from feedback_recorder.obs_controller import ObsController  # noqa: E402
 from feedback_recorder.overlay_ui import StatusOverlay  # noqa: E402
 from feedback_recorder.ram_guard import get_memory_snapshot  # noqa: E402
 from feedback_recorder.roblox_state import collect_project_state  # noqa: E402
+from feedback_recorder.session_model import PlaytestSession  # noqa: E402
+from feedback_recorder.timeline_review import open_timeline_review  # noqa: E402
 from feedback_recorder.voice_trigger import register_cuda_dll_dirs, resolve_input_device  # noqa: E402
 from feedback_recorder.window_router import route_project  # noqa: E402
 
@@ -45,12 +46,19 @@ def cmd_check(cfg_path: str | None) -> int:
         f"(commit headroom {mem.avail_commit_gb:.1f} GB, load {mem.memory_load_pct}%)"
     )
 
-    # 2. FFmpeg
+    # 2. FFmpeg & PyAV (for instant timeline scrubbing)
     try:
         ff, fp = find_ffmpeg()
         print(f"[FFmpeg]  OK -> {ff}")
     except Exception as exc:
         print(f"[FFmpeg]  FAIL -> {exc}")
+        ok = False
+    try:
+        import av
+
+        print(f"[PyAV]    OK -> v{av.__version__} (in-process fast timeline scrubbing)")
+    except Exception as exc:
+        print(f"[PyAV]    FAIL -> {exc}")
         ok = False
 
     # 3. GPU / CUDA / faster-whisper
@@ -105,7 +113,7 @@ def cmd_check(cfg_path: str | None) -> int:
             print("[OBS]     Not running right now (will auto-launch minimized when playtest mode starts).")
     else:
         print(
-            f"[Video]   Backend: ffmpeg (built-in ddagrab rolling ring, {cfg.recorder.buffer_sec}s @ "
+            f"[Video]   Backend: ffmpeg continuous session MKV (1s keyframes @ "
             f"{cfg.recorder.fps}fps, encoder={cfg.recorder.encoder}, no OBS required!)"
         )
 
@@ -199,6 +207,27 @@ def cmd_annotate(cfg_path: str | None, item_dir_str: str | None) -> int:
     return 0
 
 
+def cmd_review(cfg_path: str | None, session_dir_str: str | None) -> int:
+    cfg = load_config(cfg_path)
+    if session_dir_str:
+        sdir = Path(session_dir_str)
+    else:
+        sroot = cfg.config_path.parent / "sessions"
+        candidates = (
+            sorted([p for p in sroot.iterdir() if p.is_dir() and (p / "session.json").exists()], reverse=True)
+            if sroot.exists()
+            else []
+        )
+        sdir = next((c for c in candidates if (c / "session.mkv").exists()), None)
+        if sdir is None:
+            print(f"No recorded session with session.mkv found in {sroot}")
+            return 1
+    session = PlaytestSession.load(sdir)
+    print(f"Opening Timeline Review for {session.session_id} ({len(session.markers)} pins)...")
+    open_timeline_review(parent=None, cfg=cfg, session=session)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Playtest Feedback Recorder")
     parser.add_argument("--config", default=None, help="Path to config.toml")
@@ -219,6 +248,9 @@ def main() -> int:
     p_ann = sub.add_parser("annotate", help="Open quick circle annotation overlay for an item")
     p_ann.add_argument("item_dir", nargs="?", default=None, help="Path to item folder (defaults to latest)")
 
+    p_rev = sub.add_parser("review", help="Open fast Timeline Review for a recorded playtest session")
+    p_rev.add_argument("session_dir", nargs="?", default=None, help="Path to session folder (defaults to latest)")
+
     args = parser.parse_args()
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
@@ -229,6 +261,8 @@ def main() -> int:
     cmd = args.cmd or "run"
     if cmd == "check":
         return cmd_check(args.config)
+    if cmd == "review":
+        return cmd_review(args.config, args.session_dir)
     if cmd == "mark":
         return cmd_mark(args.config)
     if cmd == "digest":

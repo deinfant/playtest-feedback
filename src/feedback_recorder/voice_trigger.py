@@ -254,8 +254,15 @@ class LocalTranscriber:
                     is_valid=False,
                     discard_reason="missing_start_word",
                 )
-            # Strip the trigger word from the leading text cleanly
-            full_text = re.sub(rf"^\s*{re.escape(first_tokens[0])}[\s,:-]*", "", full_text, flags=re.I).strip()
+            # Strip trigger phrase ("note here", "note this", "mark here", "note", etc.)
+            # Bare trigger phrases like "note here" are valid empty-text pins for timeline review!
+            stripped = re.sub(
+                rf"^\s*{re.escape(first_tokens[0])}(?:\s+(?:here|this|that|it))?[\s,.:-]*",
+                "",
+                full_text,
+                flags=re.I,
+            ).strip()
+            full_text = stripped
 
         return TranscriptResult(
             text=full_text,
@@ -291,10 +298,12 @@ class VoiceTriggerListener:
         cfg: AudioConfig,
         on_speech_start: Callable[[float], None],
         on_utterance_ready: Callable[[Utterance], None],
+        on_raw_chunk: Optional[Callable[[np.ndarray], None]] = None,
     ) -> None:
         self.cfg = cfg
         self.on_speech_start = on_speech_start
         self.on_utterance_ready = on_utterance_ready
+        self.on_raw_chunk = on_raw_chunk
         self._armed = threading.Event()
         self._stop = threading.Event()
         self._audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=250)
@@ -354,6 +363,11 @@ class VoiceTriggerListener:
         if not self._armed.is_set():
             return
         chunk = indata[:, 0].copy()
+        if self.on_raw_chunk is not None:
+            try:
+                self.on_raw_chunk(chunk)
+            except Exception:
+                pass
         try:
             self._audio_q.put_nowait(chunk)
         except queue.Full:

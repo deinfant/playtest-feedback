@@ -2,8 +2,8 @@
 # Copy to config.toml (or run `python install.py`) and customize for your PC.
 
 [general]
-pre_roll_sec = 30.0
-post_roll_sec = 2.0
+pre_roll_sec = 20.0
+post_roll_sec = 5.0
 inbox_subpath = "feedback/inbox"
 fallback_inbox = "~/robloxProjects/feedback/inbox/_unmatched"
 projects_root = "~/robloxProjects"
@@ -40,8 +40,8 @@ min_speech_ms = 350
 min_rms = 0.008
 silence_end_ms = 1500
 max_speech_sec = 45.0
-start_word_enabled = false
-start_words = ["note", "feedback", "bug", "mark"]
+start_word_enabled = true
+start_words = ["note", "mark", "bug", "pin"]
 ignore_during_discord_call = false
 
 [whisper]

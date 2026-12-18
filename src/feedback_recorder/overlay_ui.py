@@ -13,7 +13,9 @@ from typing import Callable, Optional
 
 from PIL import Image, ImageDraw, ImageTk
 
-from .config import UiConfig
+from .config import AppConfig, UiConfig
+from .session_model import PlaytestSession
+from .timeline_review import open_timeline_review
 
 log = logging.getLogger(__name__)
 
@@ -79,18 +81,22 @@ class StatusOverlay:
         on_note_click: Optional[Callable[[], None]] = None,
         on_mark_click: Optional[Callable[[], None]] = None,
         on_circle_last_click: Optional[Callable[[], None]] = None,
+        on_stop_review_click: Optional[Callable[[], None]] = None,
     ) -> None:
         self.cfg = cfg
         self.on_toggle_armed = on_toggle_armed
         self.on_note_click = on_note_click
         self.on_mark_click = on_mark_click
         self.on_circle_last_click = on_circle_last_click
+        self.on_stop_review_click = on_stop_review_click
 
         self._cmd_q: queue.Queue[tuple] = queue.Queue()
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._state = "off"
         self._studio_connected = False
+        self._session_active = False
+        self._session_timer_text = "Ready"
         self._pulse_phase = False
 
     def start(self) -> None:
@@ -111,6 +117,18 @@ class StatusOverlay:
 
     def set_studio_connected(self, connected: bool) -> None:
         self._cmd_q.put(("studio", connected))
+
+    def set_session_status(self, active: bool, timer_text: str = "Ready", pin_count: int = 0) -> None:
+        self._cmd_q.put(("session_status", active, timer_text, pin_count))
+
+    def open_timeline_review_window(
+        self,
+        app_cfg: AppConfig,
+        session: PlaytestSession,
+        on_exported: Optional[Callable[[list[Path], Optional[Path]], None]] = None,
+        on_closed: Optional[Callable[[], None]] = None,
+    ) -> None:
+        self._cmd_q.put(("timeline_review", app_cfg, session, on_exported, on_closed))
 
     def flash_filed(self, toast_text: str = "", show_circle_btn: bool = True) -> None:
         self._cmd_q.put(("flash", toast_text, show_circle_btn))
@@ -161,6 +179,9 @@ class StatusOverlay:
         dot_canvas: Optional[tk.Canvas] = None
         dot_oval = None
         studio_badge: Optional[tk.Label] = None
+        timer_lbl: Optional[tk.Label] = None
+        mark_btn: Optional[tk.Button] = None
+        action_btn: Optional[tk.Button] = None
 
         toast_win: Optional[tk.Toplevel] = None
         toast_label: Optional[tk.Label] = None
@@ -224,6 +245,16 @@ class StatusOverlay:
             )
             studio_badge.pack(side="left", padx=(0, 5))
 
+            timer_lbl = tk.Label(
+                row,
+                text="Ready",
+                fg="#cbd5e1",
+                bg="#14171c",
+                font=("Consolas", 8, "bold"),
+                padx=2,
+            )
+            timer_lbl.pack(side="left", padx=(0, 5))
+
             if self.cfg.show_pill_buttons:
                 btn_style = dict(
                     bg="#222834",
@@ -233,26 +264,35 @@ class StatusOverlay:
                     relief="flat",
                     bd=0,
                     font=("Segoe UI", 8, "bold"),
-                    padx=7,
+                    padx=8,
                     pady=2,
                     cursor="hand2",
                     takefocus=0,
                 )
-                note_btn = tk.Button(
-                    row,
-                    text="Note / Circle",
-                    command=lambda: self._fire_async(self.on_note_click),
-                    **btn_style,
-                )
-                note_btn.pack(side="left", padx=(0, 4))
-
                 mark_btn = tk.Button(
                     row,
                     text="Mark",
                     command=lambda: self._fire_async(self.on_mark_click),
                     **btn_style,
                 )
-                mark_btn.pack(side="left")
+
+                action_btn = tk.Button(
+                    row,
+                    text="▶ Playtest",
+                    command=lambda: self._fire_async(self.on_toggle_armed),
+                    bg="#1f6f4a",
+                    fg="#ffffff",
+                    activebackground="#2ecc71",
+                    activeforeground="#0b0e11",
+                    relief="flat",
+                    bd=0,
+                    font=("Segoe UI", 8, "bold"),
+                    padx=8,
+                    pady=2,
+                    cursor="hand2",
+                    takefocus=0,
+                )
+                action_btn.pack(side="left")
 
             pill_win.update_idletasks()
             pw = pill_win.winfo_reqwidth()
@@ -260,6 +300,16 @@ class StatusOverlay:
             px, py = corner_xy(pw, pill_h)
             pill_win.geometry(f"{pw}x{pill_h}+{px}+{py}")
             _style_hud_window(pill_win)
+
+        def reposition_pill() -> None:
+            nonlocal pill_h
+            if pill_win is None:
+                return
+            pill_win.update_idletasks()
+            pw = pill_win.winfo_reqwidth()
+            pill_h = pill_win.winfo_reqheight()
+            px, py = corner_xy(pw, pill_h)
+            pill_win.geometry(f"{pw}x{pill_h}+{px}+{py}")
 
         # --- 2. Clickable 5-second Filed Toast (appears below the pill) ---
         if self.cfg.show_filed_toast:
@@ -623,6 +673,45 @@ class StatusOverlay:
                                 fg="#00e5ff" if self._studio_connected else "#5a6370",
                                 bg="#122e36" if self._studio_connected else "#1f242d",
                             )
+                    elif kind == "session_status":
+                        active, t_txt, pin_n = bool(cmd[1]), str(cmd[2]), int(cmd[3])
+                        was_active = self._session_active
+                        self._session_active = active
+                        if timer_lbl is not None:
+                            timer_lbl.config(
+                                text=f"{t_txt}" + (f" ({pin_n})" if active and pin_n > 0 else ""),
+                                fg="#f8fafc" if active else "#94a3b8",
+                            )
+                        if active != was_active and mark_btn is not None and action_btn is not None:
+                            if active:
+                                mark_btn.pack(side="left", padx=(0, 4), before=action_btn)
+                                action_btn.config(
+                                    text="■ Stop & Review",
+                                    command=lambda: self._fire_async(self.on_stop_review_click or self.on_toggle_armed),
+                                    bg="#8b2635",
+                                    activebackground="#c0394b",
+                                    activeforeground="#ffffff",
+                                )
+                            else:
+                                mark_btn.pack_forget()
+                                action_btn.config(
+                                    text="▶ Playtest",
+                                    command=lambda: self._fire_async(self.on_toggle_armed),
+                                    bg="#1f6f4a",
+                                    activebackground="#2ecc71",
+                                    activeforeground="#0b0e11",
+                                )
+                            reposition_pill()
+                        elif timer_lbl is not None:
+                            reposition_pill()
+                    elif kind == "timeline_review":
+                        open_timeline_review(
+                            parent=root,
+                            cfg=cmd[1],
+                            session=cmd[2],
+                            on_exported=cmd[3],
+                            on_closed=cmd[4],
+                        )
                     elif kind == "flash":
                         apply_dot_color(STATE_COLORS["filed"], "#ffffff")
                         if flash_restore_after_id is not None:

@@ -1,30 +1,27 @@
-"""Main application coordinator: clickable corner HUD pill, tray, OBS, VAD/Whisper, Studio pause/resume, RAM guard."""
+"""Main application coordinator: session recorder, voice/button pins, Studio auto-events, and fast Timeline Review."""
 
 from __future__ import annotations
 
 import logging
 import os
 import queue
-import tempfile
 import threading
 import time
-from concurrent.futures import Future, ThreadPoolExecutor
+from datetime import datetime
 from pathlib import Path
 from typing import Optional
 
-from PIL import Image, ImageDraw, ImageGrab
+from PIL import Image, ImageDraw
 from pynput import keyboard
 import pystray
 
 from .config import AppConfig, load_config
-from .digest import generate_digest
-from .ffmpeg_buffer import FfmpegRingBuffer
-from .item_filer import FiledItem, append_annotation_to_note, file_feedback_item
-from .obs_controller import ObsController, ReplaySaveResult
-from .overlay_ui import NoteModalResult, StatusOverlay
+from .overlay_ui import StatusOverlay
 from .ram_guard import MemorySnapshot, RamGuard
 from .roblox_state import RobloxTelemetryServer, collect_project_state
-from .voice_trigger import LocalTranscriber, Utterance, VoiceTriggerListener, write_wav
+from .session_model import PlaytestSession, SessionMarker
+from .session_recorder import ContinuousMicWriter, SessionRecorder
+from .voice_trigger import LocalTranscriber, Utterance, VoiceTriggerListener
 from .window_router import RoutedProject, route_project
 
 log = logging.getLogger(__name__)
@@ -38,78 +35,84 @@ def _make_tray_icon_image(color: str) -> Image.Image:
     return img
 
 
+def _fmt_timer(sec: float) -> str:
+    sec = max(0, int(sec))
+    return f"{sec // 60:02d}:{sec % 60:02d}"
+
+
 class FeedbackApp:
     def __init__(self, cfg: AppConfig, start_armed: bool = True, no_obs: bool = False) -> None:
         self.cfg = cfg
         self._start_armed = start_armed
-        self._no_obs = no_obs
-        self._is_ffmpeg_backend = cfg.recorder.backend.lower() != "obs"
+        self._no_video = no_obs
 
-        self.obs: FfmpegRingBuffer | ObsController = (
-            FfmpegRingBuffer(cfg.recorder) if self._is_ffmpeg_backend else ObsController(cfg.obs)
-        )
+        self.recorder = SessionRecorder(cfg.recorder)
         self.overlay = StatusOverlay(
             cfg.ui,
-            on_toggle_armed=self.toggle_armed,
-            on_note_click=self.open_note_and_circle_box,
-            on_mark_click=self.trigger_silent_mark,
-            on_circle_last_click=self.open_annotate_last,
+            on_toggle_armed=self.toggle_session,
+            on_mark_click=self.drop_manual_pin,
+            on_stop_review_click=self.stop_and_review,
         )
         self.transcriber = LocalTranscriber(cfg.whisper)
         self.telemetry = RobloxTelemetryServer(cfg.roblox)
+        self.telemetry.store.on_studio_event = self._on_studio_event
         self.ram_guard = RamGuard(cfg.ram_guard, self._on_low_ram, self._on_ram_recovered)
-        self.listener = VoiceTriggerListener(cfg.audio, self._on_speech_start, self._on_utterance_ready)
+        self.listener = VoiceTriggerListener(
+            cfg.audio,
+            self._on_speech_start,
+            self._on_utterance_ready,
+            on_raw_chunk=self._on_raw_mic_chunk,
+        )
 
         self._work_q: queue.Queue[tuple] = queue.Queue()
-        self._pool = ThreadPoolExecutor(max_workers=2, thread_name_prefix="feedback-bg")
         self._worker_thread: Optional[threading.Thread] = None
-        self._studio_poll_thread: Optional[threading.Thread] = None
+        self._status_thread: Optional[threading.Thread] = None
         self._hotkeys: Optional[keyboard.GlobalHotKeys] = None
         self._tray: Optional[pystray.Icon] = None
         self._stop_event = threading.Event()
 
-        self._armed = False
-        self._modal_open = False
+        self._session: Optional[PlaytestSession] = None
+        self._last_session: Optional[PlaytestSession] = None
+        self._mic_writer: Optional[ContinuousMicWriter] = None
+        self._session_started_epoch: float = 0.0
         self._low_ram_paused = False
-        self._pending_project: Optional[RoutedProject] = None
         self._pending_state: dict = {}
-        self._last_filed: Optional[FiledItem] = None
-        self._session_items_by_inbox: dict[Path, list[Path]] = {}
+        self._pending_project: Optional[RoutedProject] = None
         self._lock = threading.Lock()
 
+    @property
+    def is_recording_session(self) -> bool:
+        return self._session is not None
+
+    def _sessions_root(self) -> Path:
+        root = self.cfg.config_path.parent / "sessions"
+        root.mkdir(parents=True, exist_ok=True)
+        return root
+
     def start(self) -> None:
-        log.info("Starting Playtest Feedback Recorder...")
+        log.info("Starting Playtest Feedback Recorder (Session + Timeline Review mode)...")
         self.overlay.start()
         self.overlay.set_state("off")
 
         self.telemetry.start()
         self.ram_guard.start()
 
-        self._worker_thread = threading.Thread(target=self._job_worker, name="item-worker", daemon=True)
+        self._worker_thread = threading.Thread(target=self._job_worker, name="pin-worker", daemon=True)
         self._worker_thread.start()
 
-        self._studio_poll_thread = threading.Thread(target=self._studio_status_loop, name="studio-link", daemon=True)
-        self._studio_poll_thread.start()
+        self._status_thread = threading.Thread(target=self._status_tick_loop, name="hud-status-tick", daemon=True)
+        self._status_thread.start()
 
-        # Pre-warm faster-whisper in background so the first spoken item files instantaneously
+        # Pre-warm faster-whisper in background so voice pins transcribe in ~150ms
         threading.Thread(target=self._prewarm_whisper, name="whisper-warmup", daemon=True).start()
 
         self.listener.start()
         self._start_hotkeys()
 
         if self._start_armed:
-            self.set_armed(True)
+            self.start_session()
 
         self._run_tray()
-
-    def _studio_status_loop(self) -> None:
-        last_val: Optional[bool] = None
-        while not self._stop_event.is_set():
-            connected = self.telemetry.is_studio_connected
-            if connected != last_val:
-                last_val = connected
-                self.overlay.set_studio_connected(connected)
-            self._stop_event.wait(1.0)
 
     def _prewarm_whisper(self) -> None:
         try:
@@ -124,13 +127,9 @@ class FeedbackApp:
             return
         mapping = {}
         if self.cfg.hotkeys.toggle_armed:
-            mapping[self.cfg.hotkeys.toggle_armed] = self.toggle_armed
-        if self.cfg.hotkeys.note_box:
-            mapping[self.cfg.hotkeys.note_box] = self.open_note_and_circle_box
+            mapping[self.cfg.hotkeys.toggle_armed] = self.toggle_session
         if self.cfg.hotkeys.silent_mark:
-            mapping[self.cfg.hotkeys.silent_mark] = self.trigger_silent_mark
-        if self.cfg.hotkeys.annotate_last:
-            mapping[self.cfg.hotkeys.annotate_last] = self.open_annotate_last
+            mapping[self.cfg.hotkeys.silent_mark] = self.drop_manual_pin
         if not mapping:
             return
         try:
@@ -140,11 +139,40 @@ class FeedbackApp:
         except Exception as exc:
             log.warning("Could not register global hotkeys: %s", exc)
 
+    def _status_tick_loop(self) -> None:
+        last_studio: Optional[bool] = None
+        while not self._stop_event.is_set():
+            connected = self.telemetry.is_studio_connected
+            if connected != last_studio:
+                last_studio = connected
+                self.overlay.set_studio_connected(connected)
+
+            sess = self._session
+            if sess is not None:
+                elapsed = max(0.0, time.time() - self._session_started_epoch)
+                kept_pins = sum(1 for m in sess.markers if m.keep)
+                self.overlay.set_session_status(True, _fmt_timer(elapsed), kept_pins)
+                # Dynamically lock onto the real project if started from desktop before switching to Studio
+                if sess.project_name == "unmatched":
+                    cand = route_project(self.cfg)
+                    if cand.name != "unmatched":
+                        sess.project_name = cand.name
+                        sess.project_root = cand.root_path
+                        sess.inbox_dir = cand.inbox_dir
+                        sess.matched_by = cand.matched_by
+                        sess.window_title = cand.window.title
+                        sess.save()
+                        log.info("Auto-locked session project -> %s", cand.name)
+            else:
+                self.overlay.set_session_status(False, "Ready", 0)
+
+            self._stop_event.wait(0.8)
+
     def _refresh_visual_state(self) -> None:
         if self._low_ram_paused:
             self.overlay.set_state("low_ram")
             color = "#ff6b00"
-        elif self._armed:
+        elif self._session is not None:
             self.overlay.set_state("armed")
             color = "#2ecc71"
         else:
@@ -158,65 +186,190 @@ class FeedbackApp:
             except Exception:
                 pass
 
-    def toggle_armed(self) -> None:
-        self.set_armed(not self._armed)
-
-    def set_armed(self, armed: bool) -> None:
-        with self._lock:
-            if armed == self._armed:
-                return
-            self._armed = armed
-
-        if armed:
-            if not self._no_obs:
-                try:
-                    self.obs.ensure_ready()
-                except Exception as exc:
-                    log.error("OBS not ready: %s", exc)
-                    self.overlay.show_toast(f"OBS warning: {exc}", 5.0)
-            self.listener.set_armed(not self._modal_open)
-            self._refresh_visual_state()
-            self.overlay.show_toast("Playtest mode ON — speak or click Note / Circle", 2.8)
-            log.info("Playtest mode ARMED.")
+    def toggle_session(self) -> None:
+        if self._session is None:
+            self.start_session()
         else:
-            self.listener.set_armed(False)
-            self._refresh_visual_state()
-            self._flush_session_digests()
-            self.overlay.show_toast("Playtest mode OFF — digest updated", 3.0)
-            log.info("Playtest mode DISARMED.")
+            self.stop_and_review()
 
-    def _flush_session_digests(self) -> None:
+    def start_session(self) -> None:
         with self._lock:
-            snapshot = dict(self._session_items_by_inbox)
-            self._session_items_by_inbox.clear()
-        for inbox_dir, dirs in snapshot.items():
-            if not dirs:
-                continue
-            try:
-                out = generate_digest(inbox_dir, only_unread=False)
-                if out:
-                    log.info("Generated session digest: %s (%d new items)", out, len(dirs))
-            except Exception as exc:
-                log.error("Failed generating digest for %s: %s", inbox_dir, exc)
+            if self._session is not None:
+                return
+            if self._low_ram_paused:
+                self.overlay.show_toast("Cannot start: free RAM is too low", 4.0)
+                return
 
-    def _on_low_ram(self, snap: MemorySnapshot) -> None:
-        self._low_ram_paused = True
+            now_dt = datetime.now()
+            session_id = now_dt.strftime("%Y-%m-%d_%H-%M-%S")
+            session_dir = self._sessions_root() / session_id
+            session_dir.mkdir(parents=True, exist_ok=True)
+            video_path = session_dir / "session.mkv"
+            mic_wav_path = session_dir / "mic.wav"
+
+            proj = route_project(self.cfg)
+            video_mode = "no-video"
+            if not self._no_video:
+                try:
+                    video_mode = self.recorder.start(video_path)
+                except Exception as exc:
+                    log.error("Session recorder failed to start: %s", exc)
+                    self.overlay.show_toast(f"Video capture error: {exc}", 5.0)
+                    return
+
+            mic_writer = ContinuousMicWriter(mic_wav_path, sample_rate=self.cfg.audio.sample_rate)
+            mic_writer.open()
+            self._mic_writer = mic_writer
+            self._session_started_epoch = self.recorder.started_at or time.time()
+
+            sess = PlaytestSession(
+                session_id=session_id,
+                session_dir=session_dir,
+                video_path=video_path,
+                mic_wav_path=mic_wav_path,
+                project_name=proj.name,
+                project_root=proj.root_path,
+                inbox_dir=proj.inbox_dir,
+                matched_by=proj.matched_by,
+                window_title=proj.window.title,
+                started_at=now_dt.isoformat(timespec="seconds"),
+                video_mode=video_mode,
+            )
+            sess.save()
+            self._session = sess
+
+        self.listener.set_armed(True)
+        self.overlay.set_session_status(True, "00:00", 0)
+        self._refresh_visual_state()
+        trigger_hint = "say 'note here' or click Mark" if self.cfg.audio.start_word_enabled else "speak or click Mark"
+        self.overlay.show_toast(f"Recording session ({video_mode}) • {trigger_hint}", 3.2, show_circle_btn=False)
+        log.info("Playtest session started: %s (project=%s, mode=%s)", session_id, proj.name, video_mode)
+
+    def stop_and_review(self, open_review: bool = True) -> None:
+        with self._lock:
+            sess = self._session
+            if sess is None:
+                return
+            self._session = None
+            mic_writer = self._mic_writer
+            self._mic_writer = None
+
         self.listener.set_armed(False)
-        if not self._no_obs:
-            self.obs.pause_replay_buffer_for_ram()
-        self._refresh_visual_state()
-        self.overlay.show_toast(f"LOW RAM ({snap.avail_phys_gb:.1f} GB free) — buffer paused", 6.0)
+        if mic_writer is not None:
+            mic_writer.close()
 
-    def _on_ram_recovered(self, snap: MemorySnapshot) -> None:
-        self._low_ram_paused = False
-        if self._armed:
-            if not self._no_obs:
-                self.obs.resume_replay_buffer_after_ram()
-            self.listener.set_armed(not self._modal_open)
+        dur = self.recorder.stop() if not self._no_video else max(0.0, time.time() - self._session_started_epoch)
+        sess.duration_sec = max(dur, 0.5)
+        sess.clamp_markers_to_duration()
+        sess.save()
+        self._last_session = sess
+
+        self.overlay.set_session_status(False, "Ready", 0)
         self._refresh_visual_state()
-        self.overlay.show_toast(f"RAM recovered ({snap.avail_phys_gb:.1f} GB free) — buffer resumed", 3.5)
+        log.info("Playtest session stopped: %s (%.1fs, %d pins)", sess.session_id, sess.duration_sec, len(sess.markers))
+
+        if open_review:
+            self._open_review_window(sess)
+
+    def _open_review_window(self, sess: PlaytestSession) -> None:
+        def on_exported(dirs: list[Path], _dig: Optional[Path]) -> None:
+            self.overlay.flash_filed(f"Exported {len(dirs)} items -> {sess.project_name}", show_circle_btn=False)
+
+        self.overlay.open_timeline_review_window(self.cfg, sess, on_exported=on_exported)
+
+    def open_last_session_review(self) -> None:
+        sess = self._last_session
+        if sess is None:
+            # Find most recent unexported session on disk
+            sroot = self._sessions_root()
+            candidates = sorted(
+                [p for p in sroot.iterdir() if p.is_dir() and (p / "session.json").exists()],
+                reverse=True,
+            )
+            for cand in candidates:
+                try:
+                    loaded = PlaytestSession.load(cand)
+                    if loaded.video_path.exists():
+                        sess = loaded
+                        break
+                except Exception:
+                    continue
+        if sess is None or not sess.video_path.exists():
+            self.overlay.show_toast("No unexported recorded session found", 3.0)
+            return
+        self._open_review_window(sess)
+
+    def _on_raw_mic_chunk(self, chunk) -> None:
+        mw = self._mic_writer
+        if mw is not None:
+            mw.write_chunk(chunk)
+
+    def _session_time_for(self, epoch_t: float) -> float:
+        return max(0.0, epoch_t - self._session_started_epoch)
+
+    def _maybe_update_project(self, sess: PlaytestSession, proj: RoutedProject) -> None:
+        if proj.name != "unmatched" and sess.project_name == "unmatched":
+            sess.project_name = proj.name
+            sess.project_root = proj.root_path
+            sess.inbox_dir = proj.inbox_dir
+            sess.matched_by = proj.matched_by
+            sess.window_title = proj.window.title
+
+    def drop_manual_pin(self) -> None:
+        sess = self._session
+        if sess is None:
+            self.overlay.show_toast("Start Playtest first to drop pins", 2.5)
+            return
+        now = time.time()
+        t_sec = self._session_time_for(now)
+        proj = route_project(self.cfg)
+        st = collect_project_state(proj, self.telemetry, stale_sec=self.cfg.roblox.telemetry_stale_sec)
+        with self._lock:
+            self._maybe_update_project(sess, proj)
+            marker = SessionMarker.create(
+                time_sec=t_sec,
+                pre_roll_sec=self.cfg.general.pre_roll_sec,
+                post_roll_sec=self.cfg.general.post_roll_sec,
+                source="button",
+                text="",
+                keep=True,
+                state=st,
+            )
+            sess.add_marker(marker)
+        self.overlay.flash_filed(f"Pinned {_fmt_timer(t_sec)}", show_circle_btn=False)
+        log.info("Dropped manual pin at %.1fs", t_sec)
+
+    def _on_studio_event(self, ev: dict) -> None:
+        sess = self._session
+        if sess is None:
+            return
+        kind = str(ev.get("kind") or "")
+        if kind not in ("player_died", "stop_changed"):
+            return
+        t_sec = self._session_time_for(time.time())
+        detail = str(ev.get("detail") or kind)
+        with self._lock:
+            # Avoid duplicate auto ticks within 2 seconds of the same kind
+            if any(m.source == "auto_event" and m.event_label == kind and abs(m.time_sec - t_sec) < 2.0 for m in sess.markers):
+                return
+            proj = route_project(self.cfg)
+            st = collect_project_state(proj, self.telemetry, stale_sec=self.cfg.roblox.telemetry_stale_sec)
+            marker = SessionMarker.create(
+                time_sec=t_sec,
+                pre_roll_sec=15.0,
+                post_roll_sec=4.0,
+                source="auto_event",
+                text=detail,
+                tone="problem" if kind == "player_died" else "note",
+                keep=False,  # Subtle reference tick; user decides on the timeline whether to export
+                state=st,
+                event_label=kind,
+            )
+            sess.add_marker(marker)
 
     def _on_speech_start(self, started_at: float) -> None:
+        if self._session is None:
+            return
         proj = route_project(self.cfg)
         st = collect_project_state(proj, self.telemetry, stale_sec=self.cfg.roblox.telemetry_stale_sec)
         with self._lock:
@@ -225,6 +378,10 @@ class FeedbackApp:
         self.overlay.set_state("recording")
 
     def _on_utterance_ready(self, utt: Utterance) -> None:
+        sess = self._session
+        if sess is None:
+            self._refresh_visual_state()
+            return
         with self._lock:
             proj = self._pending_project or route_project(self.cfg)
             st = (
@@ -234,170 +391,7 @@ class FeedbackApp:
             )
             self._pending_project = None
             self._pending_state = {}
-        self.overlay.set_state("processing")
-        self._work_q.put(("voice", utt, proj, st))
-
-    def trigger_silent_mark(self) -> None:
-        if self._low_ram_paused:
-            self.overlay.show_toast("Cannot mark: RAM guard active", 3.0)
-            return
-        proj = route_project(self.cfg)
-        st = collect_project_state(proj, self.telemetry, stale_sec=self.cfg.roblox.telemetry_stale_sec)
-        self.overlay.set_state("processing")
-        self._work_q.put(("silent", time.time(), proj, st))
-
-    def _pause_for_modal(self) -> bool:
-        self._modal_open = True
-        self.listener.set_armed(False)
-        paused_studio = False
-        if self.cfg.roblox.auto_pause_on_note and self.telemetry.is_studio_connected:
-            paused_studio = self.telemetry.request_pause(wait_ack_sec=0.8)
-            log.info("Requested Studio pause for modal (acked=%s).", paused_studio)
-        return paused_studio
-
-    def _resume_after_modal(self, did_pause_studio: bool) -> bool:
-        self._modal_open = False
-        if self._armed and not self._low_ram_paused:
-            self.listener.set_armed(True)
-        resumed = True
-        if did_pause_studio:
-            resumed = self.telemetry.request_resume(wait_ack_sec=0.9)
-            log.info("Requested Studio resume after modal (acked=%s).", resumed)
-        return resumed
-
-    def open_note_and_circle_box(self) -> None:
-        """Click 'Note / Circle': pause Studio, grab live screenshot + 30s replay, let user draw & type."""
-        if self._modal_open:
-            return
-
-        # 1. Capture active window, project, state, and screen BEFORE our modal appears
-        proj = route_project(self.cfg)
-        state = collect_project_state(proj, self.telemetry, stale_sec=self.cfg.roblox.telemetry_stale_sec)
-        capture_time = time.time()
-
-        tmp_dir = Path(tempfile.mkdtemp(prefix="fb_note_"))
-        shot_path = tmp_dir / "capture.jpg"
-        ann_path = tmp_dir / "annotated.png"
-        try:
-            ImageGrab.grab().convert("RGB").save(shot_path, quality=90)
-        except Exception as exc:
-            log.warning("Live screenshot capture failed: %s", exc)
-
-        # 2. Pause Studio & mic while user types/circles
-        did_pause = self._pause_for_modal()
-
-        # 3. Trigger OBS replay save in background right away so the 30s pre-roll is preserved
-        replay_future: Optional[Future[Optional[ReplaySaveResult]]] = None
-        if not self._no_obs and not self._low_ram_paused:
-            def _save_obs() -> Optional[ReplaySaveResult]:
-                try:
-                    self.obs.ensure_ready()
-                    return self.obs.save_replay()
-                except Exception as exc:
-                    log.warning("OBS replay save skipped for note modal: %s", exc)
-                    return None
-
-            replay_future = self._pool.submit(_save_obs)
-
-        def on_modal_done(res: NoteModalResult) -> None:
-            resumed_ok = self._resume_after_modal(did_pause)
-            try:
-                if not res.saved or (not res.text.strip() and res.annotated_path is None):
-                    if did_pause and not resumed_ok:
-                        self.overlay.show_toast("Cancelled • click Studio Resume if still paused", 3.5)
-                    return
-
-                self.overlay.set_state("processing")
-                replay_res: Optional[ReplaySaveResult] = None
-                if replay_future is not None:
-                    try:
-                        replay_res = replay_future.result(timeout=6.0)
-                    except Exception:
-                        replay_res = None
-
-                filed = file_feedback_item(
-                    cfg=self.cfg,
-                    project=proj,
-                    raw_replay_path=replay_res.path if replay_res else None,
-                    replay_saved_at=replay_res.saved_at if replay_res else capture_time,
-                    speech_started_at=capture_time,
-                    transcript=None,
-                    state=state,
-                    is_silent=(not bool(res.text.strip())),
-                    typed_text=res.text,
-                    tone_override=res.tone_override,
-                    extra_capture_frame=shot_path if shot_path.exists() else None,
-                    annotated_source_path=res.annotated_path,
-                    cleanup_raw_replay=self._is_ffmpeg_backend,
-                )
-                self._record_filed(filed, proj.inbox_dir, show_circle_btn=False, resume_hint=(did_pause and not resumed_ok))
-            finally:
-                self._refresh_visual_state()
-                for p in (shot_path, ann_path):
-                    p.unlink(missing_ok=True)
-                try:
-                    tmp_dir.rmdir()
-                except OSError:
-                    pass
-
-        self.overlay.open_note_modal(
-            image_path=shot_path,
-            out_annotated_path=ann_path,
-            initial_text="",
-            studio_paused=did_pause,
-            title=f"Feedback — {proj.name}",
-            on_done=on_modal_done,
-        )
-
-    def open_annotate_last(self) -> None:
-        """Click 'Circle / Edit' on the toast or tray: pause Studio & edit/circle the last filed item."""
-        if self._modal_open:
-            return
-        item = self._last_filed
-        if item is None:
-            self.overlay.show_toast("No feedback item filed yet — click Note / Circle", 2.8)
-            return
-
-        target_img: Optional[Path] = None
-        if item.frames:
-            target_img = item.frames[-1].path
-        else:
-            candidates = sorted((item.item_dir / "frames").glob("*.jpg"))
-            if candidates:
-                target_img = candidates[-1]
-        if target_img is None or not target_img.exists():
-            self.overlay.show_toast("No frame available on last item", 2.5)
-            return
-
-        did_pause = self._pause_for_modal()
-        out_path = item.item_dir / "frames" / "annotated.png"
-
-        def on_modal_done(res: NoteModalResult) -> None:
-            resumed_ok = self._resume_after_modal(did_pause)
-            if res.saved:
-                append_annotation_to_note(
-                    item.item_dir,
-                    annotated_filename="annotated.png",
-                    updated_text=res.text if res.text != item.transcript_text else None,
-                    tone_override=res.tone_override if res.tone_override != "auto" else None,
-                )
-                if res.text:
-                    item.transcript_text = res.text
-                msg = "Updated item & circle"
-                if did_pause and not resumed_ok:
-                    msg += " • click Studio Resume if paused"
-                self.overlay.show_toast(msg, 3.0)
-            elif did_pause and not resumed_ok:
-                self.overlay.show_toast("Click Studio Resume if still paused", 3.0)
-
-        self.overlay.open_note_modal(
-            image_path=target_img,
-            out_annotated_path=out_path,
-            initial_text=item.transcript_text,
-            studio_paused=did_pause,
-            title=f"Circle / Edit — {item.item_id}",
-            on_done=on_modal_done,
-        )
+        self._work_q.put(("voice_pin", sess, utt, proj, st))
 
     def _job_worker(self) -> None:
         while not self._stop_event.is_set():
@@ -407,122 +401,74 @@ class FeedbackApp:
                 continue
 
             try:
-                kind = job[0]
-                if kind == "voice":
-                    self._handle_voice_job(job[1], job[2], job[3])
-                elif kind == "silent":
-                    self._handle_silent_job(job[1], job[2], job[3])
+                if job[0] == "voice_pin":
+                    self._handle_voice_pin(job[1], job[2], job[3], job[4])
             except Exception as exc:
-                log.exception("Failed processing feedback job: %s", exc)
-                self.overlay.show_toast(f"Feedback error: {exc}", 5.0)
+                log.exception("Failed processing voice pin: %s", exc)
             finally:
                 self._refresh_visual_state()
 
-    def _handle_voice_job(self, utt: Utterance, project: RoutedProject, state: dict) -> None:
-        elapsed_after_speech = time.time() - utt.ended_at
-        wait_more = self.cfg.general.post_roll_sec - elapsed_after_speech
-        if wait_more > 0.05:
-            time.sleep(min(wait_more, 5.0))
-
-        raw_replay_path: Optional[Path] = None
-        replay_saved_at = time.time()
-        if not self._no_obs:
-            try:
-                res = self.obs.save_replay()
-                raw_replay_path = res.path
-                replay_saved_at = res.saved_at
-            except Exception as exc:
-                log.error("OBS save_replay failed: %s", exc)
-
-        transcript = self.transcriber.transcribe(
+    def _handle_voice_pin(
+        self,
+        sess: PlaytestSession,
+        utt: Utterance,
+        proj: RoutedProject,
+        state: dict,
+    ) -> None:
+        tr = self.transcriber.transcribe(
             utt.audio_f32,
             sample_rate=utt.sample_rate,
             start_word_enabled=self.cfg.audio.start_word_enabled,
             start_words=self.cfg.audio.start_words,
         )
-
-        if not transcript.is_valid:
-            log.info("Discarded trigger (%s): %r", transcript.discard_reason, transcript.text)
-            if raw_replay_path and (self._is_ffmpeg_backend or self.cfg.general.delete_raw_replay_after_cut):
-                raw_replay_path.unlink(missing_ok=True)
+        if not tr.is_valid:
+            log.debug("Ignored non-trigger speech (%s): %r", tr.discard_reason, tr.text)
             return
 
-        # Write temp mic WAV so FFmpeg-mode clips get synced voice audio
-        tmp_mic_wav: Optional[Path] = None
-        if self._is_ffmpeg_backend and raw_replay_path is not None:
-            try:
-                tmp_mic_wav = raw_replay_path.with_suffix(".mic.wav")
-                write_wav(tmp_mic_wav, utt.audio_f32, sample_rate=utt.sample_rate)
-            except Exception as exc:
-                log.debug("Could not write temp mic WAV: %s", exc)
-                tmp_mic_wav = None
-
-        try:
-            filed = file_feedback_item(
-                cfg=self.cfg,
-                project=project,
-                raw_replay_path=raw_replay_path,
-                replay_saved_at=replay_saved_at,
-                speech_started_at=utt.started_at,
-                transcript=transcript,
-                state=state,
-                is_silent=False,
-                mic_wav=tmp_mic_wav,
-                cleanup_raw_replay=self._is_ffmpeg_backend,
-            )
-        finally:
-            if tmp_mic_wav is not None:
-                tmp_mic_wav.unlink(missing_ok=True)
-        self._record_filed(filed, project.inbox_dir, show_circle_btn=True)
-
-    def _handle_silent_job(self, mark_time: float, project: RoutedProject, state: dict) -> None:
-        raw_replay_path: Optional[Path] = None
-        replay_saved_at = mark_time
-        if not self._no_obs:
-            try:
-                self.obs.ensure_ready()
-                res = self.obs.save_replay()
-                raw_replay_path = res.path
-                replay_saved_at = res.saved_at
-            except Exception as exc:
-                log.error("OBS save_replay (silent mark) failed: %s", exc)
-                self.overlay.show_toast(f"OBS error: {exc}", 4.5)
-                return
-
-        filed = file_feedback_item(
-            cfg=self.cfg,
-            project=project,
-            raw_replay_path=raw_replay_path,
-            replay_saved_at=replay_saved_at,
-            speech_started_at=mark_time,
-            transcript=None,
-            state=state,
-            is_silent=True,
-            cleanup_raw_replay=self._is_ffmpeg_backend,
-        )
-        self._record_filed(filed, project.inbox_dir, show_circle_btn=True)
-
-    def _record_filed(
-        self,
-        filed: FiledItem,
-        inbox_dir: Path,
-        show_circle_btn: bool = True,
-        resume_hint: bool = False,
-    ) -> None:
+        t_sec = self._session_time_for(utt.started_at)
+        speech_dur = max(2.0, utt.ended_at - utt.started_at)
+        words_json = [
+            {"word": w.word, "start": round(w.start, 3), "end": round(w.end, 3), "probability": round(w.probability, 3)}
+            for w in tr.words
+        ]
         with self._lock:
-            self._last_filed = filed
-            self._session_items_by_inbox.setdefault(inbox_dir, []).append(filed.item_dir)
-        snippet = (filed.transcript_text[:40] + "...") if len(filed.transcript_text) > 43 else filed.transcript_text
-        label = f"[{filed.tone}] {snippet}" if snippet else "[silent mark]"
-        msg = f"Filed {filed.project_name} {label}"
-        if resume_hint:
-            msg += " • click Studio Resume if paused"
-        self.overlay.flash_filed(msg, show_circle_btn=show_circle_btn)
+            self._maybe_update_project(sess, proj)
+            marker = SessionMarker.create(
+                time_sec=t_sec,
+                pre_roll_sec=self.cfg.general.pre_roll_sec,
+                post_roll_sec=max(self.cfg.general.post_roll_sec, speech_dur + 2.0),
+                source="voice",
+                text=tr.text,
+                keep=True,
+                words=words_json,
+                state=state,
+            )
+            sess.add_marker(marker)
+
+        snippet = (tr.text[:36] + "...") if len(tr.text) > 39 else tr.text
+        toast = f"Pinned {_fmt_timer(t_sec)}: {snippet}" if snippet else f"Pinned {_fmt_timer(t_sec)}"
+        self.overlay.flash_filed(toast, show_circle_btn=False)
+        log.info("Dropped voice pin at %.1fs: %r", t_sec, tr.text)
+
+    def _on_low_ram(self, snap: MemorySnapshot) -> None:
+        self._low_ram_paused = True
+        if self._session is not None:
+            self.stop_and_review(open_review=False)
+        self._refresh_visual_state()
+        self.overlay.show_toast(
+            f"LOW RAM ({snap.avail_phys_gb:.1f} GB free) — session saved & stopped",
+            6.0,
+        )
+
+    def _on_ram_recovered(self, snap: MemorySnapshot) -> None:
+        self._low_ram_paused = False
+        self._refresh_visual_state()
+        self.overlay.show_toast(f"RAM recovered ({snap.avail_phys_gb:.1f} GB free)", 3.0)
 
     def _toggle_start_word(self) -> None:
         self.cfg.audio.start_word_enabled = not self.cfg.audio.start_word_enabled
-        mode = "ON (say 'note ...')" if self.cfg.audio.start_word_enabled else "OFF (any speech)"
-        self.overlay.show_toast(f"Start-word mode: {mode}", 3.0)
+        mode = "ON (say 'note here' / 'note ...')" if self.cfg.audio.start_word_enabled else "OFF (any speech pins)"
+        self.overlay.show_toast(f"Start-word trigger: {mode}", 3.0)
         if self._tray:
             self._tray.update_menu()
 
@@ -533,15 +479,8 @@ class FeedbackApp:
         if self._tray:
             self._tray.update_menu()
 
-    def _toggle_auto_pause(self) -> None:
-        self.cfg.roblox.auto_pause_on_note = not self.cfg.roblox.auto_pause_on_note
-        mode = "ON" if self.cfg.roblox.auto_pause_on_note else "OFF"
-        self.overlay.show_toast(f"Auto-pause Studio on Note/Circle: {mode}", 3.0)
-        if self._tray:
-            self._tray.update_menu()
-
     def _open_current_inbox(self) -> None:
-        target = self._last_filed.item_dir.parent if self._last_filed else route_project(self.cfg).inbox_dir
+        target = self._session.inbox_dir if self._session else route_project(self.cfg).inbox_dir
         target.mkdir(parents=True, exist_ok=True)
         os.startfile(str(target))  # type: ignore[attr-defined]
 
@@ -552,22 +491,16 @@ class FeedbackApp:
     def _run_tray(self) -> None:
         menu = pystray.Menu(
             pystray.MenuItem(
-                lambda _i: "Playtest Mode: ON (Click to Disarm)" if self._armed else "Playtest Mode: OFF (Click to Arm)",
-                lambda _icon, _item: self.toggle_armed(),
-                checked=lambda _item: self._armed,
+                lambda _i: "Stop Playtest & Open Timeline Review" if self._session else "Start Playtest Recording",
+                lambda _icon, _item: self.toggle_session(),
+                checked=lambda _item: self._session is not None,
                 default=True,
             ),
-            pystray.MenuItem("Write Note & Circle (Pause Studio)", lambda _icon, _item: self.open_note_and_circle_box()),
-            pystray.MenuItem("Silent Mark Now", lambda _icon, _item: self.trigger_silent_mark()),
-            pystray.MenuItem("Circle / Edit Last Item", lambda _icon, _item: self.open_annotate_last()),
+            pystray.MenuItem("Drop Pin Now (Mark)", lambda _icon, _item: self.drop_manual_pin()),
+            pystray.MenuItem("Reopen Last Session Review", lambda _icon, _item: self.open_last_session_review()),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
-                "Auto-Pause Studio When Writing/Circling",
-                lambda _icon, _item: self._toggle_auto_pause(),
-                checked=lambda _item: self.cfg.roblox.auto_pause_on_note,
-            ),
-            pystray.MenuItem(
-                "Start-Word Mode ('note ...')",
+                "Require Start Word ('note here' / 'note ...')",
                 lambda _icon, _item: self._toggle_start_word(),
                 checked=lambda _item: self.cfg.audio.start_word_enabled,
             ),
@@ -584,7 +517,7 @@ class FeedbackApp:
 
         self._tray = pystray.Icon(
             "feedback_recorder",
-            _make_tray_icon_image("#2ecc71" if self._armed else "#6e7681"),
+            _make_tray_icon_image("#2ecc71" if self._session else "#6e7681"),
             "Playtest Feedback Recorder",
             menu,
         )
@@ -598,9 +531,8 @@ class FeedbackApp:
             return
         log.info("Shutting down Playtest Feedback Recorder...")
         self._stop_event.set()
-        if self._armed:
-            self._armed = False
-            self._flush_session_digests()
+        if self._session is not None:
+            self.stop_and_review(open_review=False)
         self.listener.stop()
         if self._hotkeys is not None:
             try:
@@ -609,16 +541,13 @@ class FeedbackApp:
                 pass
         self.ram_guard.stop()
         self.telemetry.stop()
-        if not self._no_obs:
-            self.obs.shutdown()
         self.overlay.stop()
-        self._pool.shutdown(wait=False)
         if self._tray is not None:
             try:
                 self._tray.stop()
             except Exception:
                 pass
-        log.info("Shutdown complete (only processes started by this tool were stopped).")
+        log.info("Shutdown complete.")
 
 
 def run_app(config_path: Optional[str] = None, start_armed: bool = True, no_obs: bool = False) -> None:

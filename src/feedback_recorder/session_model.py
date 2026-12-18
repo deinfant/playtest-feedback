@@ -1,0 +1,143 @@
+"""Data model and crash-safe JSON persistence for a recorded playtest session."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Optional
+
+
+@dataclass
+class SessionMarker:
+    id: str
+    time_sec: float
+    focus_time_sec: float
+    clip_start_sec: float
+    clip_end_sec: float
+    source: str = "button"  # "voice" | "button" | "timeline" | "auto_event"
+    text: str = ""
+    tone: str = "auto"  # "auto" | "problem" | "praise" | "idea" | "note"
+    keep: bool = True
+    # Normalized [0..1, 0..1] polyline strokes so circles persist across marker switches & reloads
+    strokes: list[list[list[float]]] = field(default_factory=list)
+    words: list[dict[str, Any]] = field(default_factory=list)
+    state: dict[str, Any] = field(default_factory=dict)
+    event_label: str = ""
+    created_at: str = ""
+
+    @classmethod
+    def create(
+        cls,
+        time_sec: float,
+        pre_roll_sec: float = 20.0,
+        post_roll_sec: float = 5.0,
+        source: str = "button",
+        text: str = "",
+        tone: str = "auto",
+        keep: bool = True,
+        words: Optional[list[dict[str, Any]]] = None,
+        state: Optional[dict[str, Any]] = None,
+        event_label: str = "",
+    ) -> "SessionMarker":
+        t = max(0.0, round(time_sec, 3))
+        return cls(
+            id=uuid.uuid4().hex[:8],
+            time_sec=t,
+            focus_time_sec=t,
+            clip_start_sec=max(0.0, round(t - pre_roll_sec, 3)),
+            clip_end_sec=round(t + post_roll_sec, 3),
+            source=source,
+            text=text.strip(),
+            tone=tone,
+            keep=keep,
+            strokes=[],
+            words=list(words or []),
+            state=dict(state or {}),
+            event_label=event_label,
+            created_at=datetime.now().isoformat(timespec="seconds"),
+        )
+
+
+@dataclass
+class PlaytestSession:
+    session_id: str
+    session_dir: Path
+    video_path: Path
+    mic_wav_path: Path
+    project_name: str
+    project_root: Optional[Path]
+    inbox_dir: Path
+    matched_by: str
+    window_title: str
+    started_at: str
+    duration_sec: float = 0.0
+    video_mode: str = ""
+    exported: bool = False
+    markers: list[SessionMarker] = field(default_factory=list)
+
+    @property
+    def json_path(self) -> Path:
+        return self.session_dir / "session.json"
+
+    def save(self) -> Path:
+        self.session_dir.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "session_id": self.session_id,
+            "video_path": str(self.video_path),
+            "mic_wav_path": str(self.mic_wav_path),
+            "project_name": self.project_name,
+            "project_root": str(self.project_root) if self.project_root else None,
+            "inbox_dir": str(self.inbox_dir),
+            "matched_by": self.matched_by,
+            "window_title": self.window_title,
+            "started_at": self.started_at,
+            "duration_sec": round(self.duration_sec, 3),
+            "video_mode": self.video_mode,
+            "exported": self.exported,
+            "markers": [asdict(m) for m in self.markers],
+        }
+        tmp = self.json_path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp.replace(self.json_path)
+        return self.json_path
+
+    @classmethod
+    def load(cls, session_dir: Path) -> "PlaytestSession":
+        jpath = session_dir / "session.json" if session_dir.is_dir() else session_dir
+        data = json.loads(jpath.read_text(encoding="utf-8"))
+        sdir = jpath.parent
+        markers = [SessionMarker(**m) for m in data.get("markers", [])]
+        return cls(
+            session_id=data["session_id"],
+            session_dir=sdir,
+            video_path=Path(data["video_path"]),
+            mic_wav_path=Path(data["mic_wav_path"]),
+            project_name=data.get("project_name", "unmatched"),
+            project_root=Path(data["project_root"]) if data.get("project_root") else None,
+            inbox_dir=Path(data["inbox_dir"]),
+            matched_by=data.get("matched_by", "fallback"),
+            window_title=data.get("window_title", ""),
+            started_at=data.get("started_at", ""),
+            duration_sec=float(data.get("duration_sec", 0.0)),
+            video_mode=data.get("video_mode", ""),
+            exported=bool(data.get("exported", False)),
+            markers=markers,
+        )
+
+    def add_marker(self, marker: SessionMarker) -> SessionMarker:
+        self.markers.append(marker)
+        self.markers.sort(key=lambda m: m.time_sec)
+        self.save()
+        return marker
+
+    def clamp_markers_to_duration(self) -> None:
+        if self.duration_sec <= 0:
+            return
+        for m in self.markers:
+            m.time_sec = min(self.duration_sec, max(0.0, m.time_sec))
+            m.focus_time_sec = min(self.duration_sec, max(0.0, m.focus_time_sec))
+            m.clip_start_sec = min(self.duration_sec, max(0.0, m.clip_start_sec))
+            m.clip_end_sec = min(self.duration_sec, max(m.clip_start_sec + 0.5, m.clip_end_sec))

@@ -16,7 +16,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from .config import RobloxConfig
 from .window_router import RoutedProject
@@ -34,6 +34,8 @@ class RobloxTelemetryStore:
         self._latest_at: float = 0.0
         self._events: collections.deque[dict[str, Any]] = collections.deque(maxlen=400)
         self._event_window_sec = event_window_sec
+        self._seen_studio_event_keys: collections.deque[tuple] = collections.deque(maxlen=250)
+        self.on_studio_event: Optional[Callable[[dict[str, Any]], None]] = None
 
         # Bidirectional pause/resume coordination with FeedbackBridge.lua Studio plugin
         self._desired_paused: bool = False
@@ -52,6 +54,7 @@ class RobloxTelemetryStore:
 
     def update_state(self, payload: dict[str, Any]) -> dict[str, Any]:
         now = time.time()
+        new_events: list[dict[str, Any]] = []
         with self._lock:
             self._latest_state = payload
             self._latest_at = now
@@ -60,11 +63,28 @@ class RobloxTelemetryStore:
                 ev = dict(payload["event"])
                 ev.setdefault("received_at", now)
                 self._events.append(ev)
-            return {
+                new_events.append(ev)
+            if isinstance(payload.get("recent_events"), list):
+                for raw_ev in payload["recent_events"]:
+                    if not isinstance(raw_ev, dict):
+                        continue
+                    key = (raw_ev.get("t"), raw_ev.get("kind"), raw_ev.get("detail"))
+                    if key not in self._seen_studio_event_keys:
+                        self._seen_studio_event_keys.append(key)
+                        new_events.append(dict(raw_ev))
+            cb = self.on_studio_event
+            resp = {
                 "ok": True,
                 "paused": self._desired_paused,
                 "command_id": self._command_id,
             }
+        if cb is not None:
+            for ev in new_events:
+                try:
+                    cb(ev)
+                except Exception:
+                    pass
+        return resp
 
     def push_event(self, event: dict[str, Any]) -> None:
         now = time.time()

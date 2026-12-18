@@ -24,8 +24,8 @@ class ProjectRule:
 
 @dataclass
 class GeneralConfig:
-    pre_roll_sec: float = 30.0
-    post_roll_sec: float = 2.0
+    pre_roll_sec: float = 20.0
+    post_roll_sec: float = 5.0
     inbox_subpath: str = "feedback/inbox"
     fallback_inbox: Path = field(default_factory=lambda: ROOT_DIR / "inbox" / "_unmatched")
     projects_root: Path = field(default_factory=lambda: ROOT_DIR.parent)
@@ -66,8 +66,8 @@ class AudioConfig:
     min_rms: float = 0.008
     silence_end_ms: int = 1500
     max_speech_sec: float = 45.0
-    start_word_enabled: bool = False
-    start_words: list[str] = field(default_factory=lambda: ["note", "feedback", "bug", "mark"])
+    start_word_enabled: bool = True
+    start_words: list[str] = field(default_factory=lambda: ["note", "mark", "bug", "pin"])
     ignore_during_discord_call: bool = False
 
 
