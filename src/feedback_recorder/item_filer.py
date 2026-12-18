@@ -163,6 +163,8 @@ def file_feedback_item(
     tone_override: str = "auto",
     extra_capture_frame: Optional[Path] = None,
     annotated_source_path: Optional[Path] = None,
+    mic_wav: Optional[Path] = None,
+    cleanup_raw_replay: bool = False,
 ) -> FiledItem:
     """Create timestamped item folder containing clip.mp4, transcript.json, frames/, state.json, note.md."""
     import shutil
@@ -214,6 +216,7 @@ def file_feedback_item(
             out_mp4=clip_path,
             keep_last_sec=keep_sec,
             speech_offset_from_end_sec=speech_offset_from_end,
+            mic_wav=mic_wav,
         )
 
         extracted_frames = extract_item_frames(
@@ -227,7 +230,7 @@ def file_feedback_item(
             is_silent=(is_silent or transcript is None),
         )
 
-        if cfg.general.delete_raw_replay_after_cut:
+        if cleanup_raw_replay or cfg.general.delete_raw_replay_after_cut:
             try:
                 raw_replay_path.unlink(missing_ok=True)
             except OSError:

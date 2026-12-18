@@ -16,14 +16,15 @@ import numpy as np
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from feedback_recorder.config import RobloxConfig, load_config  # noqa: E402
+from feedback_recorder.config import RecorderConfig, RobloxConfig, load_config  # noqa: E402
 from feedback_recorder.digest import generate_digest  # noqa: E402
+from feedback_recorder.ffmpeg_buffer import FfmpegRingBuffer  # noqa: E402
 from feedback_recorder.item_filer import append_annotation_to_note, file_feedback_item  # noqa: E402
-from feedback_recorder.media_processor import WordTimestamp, find_ffmpeg, probe_duration  # noqa: E402
+from feedback_recorder.media_processor import WordTimestamp, _has_audio_stream, find_ffmpeg, probe_duration  # noqa: E402
 from feedback_recorder.ram_guard import get_memory_snapshot  # noqa: E402
 from feedback_recorder.roblox_state import RobloxTelemetryServer, collect_project_state  # noqa: E402
 from feedback_recorder.tone import classify_tone  # noqa: E402
-from feedback_recorder.voice_trigger import StreamingSileroVAD, TranscriptResult  # noqa: E402
+from feedback_recorder.voice_trigger import StreamingSileroVAD, TranscriptResult, write_wav  # noqa: E402
 from feedback_recorder.window_router import RoutedProject, WindowInfo, route_project  # noqa: E402
 
 
@@ -171,6 +172,44 @@ class TestFeedbackRecorder(unittest.TestCase):
             note = (filed.item_dir / "note.md").read_text(encoding="utf-8")
             self.assertIn("This collision box sticks out too far", note)
             self.assertIn("annotated.png", note)
+
+    def test_ffmpeg_ring_buffer_live_capture_and_mic_mux(self):
+        rcfg = RecorderConfig(backend="ffmpeg", fps=30, buffer_sec=12, segment_sec=2, encoder="auto")
+        buf = FfmpegRingBuffer(rcfg)
+        try:
+            buf.ensure_ready()
+            self.assertTrue(buf.is_replay_buffer_active())
+            time.sleep(3.2)
+            res = buf.save_replay()
+            self.assertTrue(res.path.exists())
+            self.assertGreater(probe_duration(res.path), 1.0)
+
+            with tempfile.TemporaryDirectory() as td:
+                tmp = Path(td)
+                mic_wav = tmp / "mic.wav"
+                t = np.linspace(0, 1.2, int(16000 * 1.2), dtype=np.float32)
+                write_wav(mic_wav, 0.2 * np.sin(2 * np.pi * 440 * t), sample_rate=16000)
+
+                cfg = load_config(ROOT / "config.example.toml")
+                cfg.general.pre_roll_sec = 3.0
+                proj = RoutedProject("testproj", tmp, tmp / "inbox", "", "window:test", WindowInfo(1, "test", 1, "x.exe"))
+                filed = file_feedback_item(
+                    cfg=cfg,
+                    project=proj,
+                    raw_replay_path=res.path,
+                    replay_saved_at=res.saved_at,
+                    speech_started_at=res.saved_at - 1.5,
+                    transcript=TranscriptResult("look at this", [WordTimestamp("this", 0.6, 0.9)], "en", 0.05, 1.2, True),
+                    state={},
+                    mic_wav=mic_wav,
+                    cleanup_raw_replay=True,
+                )
+                self.assertTrue(filed.clip_path is not None and filed.clip_path.exists())
+                self.assertTrue(_has_audio_stream(filed.clip_path))
+                self.assertFalse(res.path.exists())  # cleaned up temp ring replay
+        finally:
+            buf.shutdown()
+            self.assertFalse(buf.is_replay_buffer_active())
 
     def test_end_to_end_item_filing_clip_frames_and_digest(self):
         cfg = load_config(ROOT / "config.toml")

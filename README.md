@@ -4,6 +4,7 @@ Zero-effort local playtest feedback recorder for Roblox Studio (and any other pr
 
 ## How It Works
 
+- **Built-in zero-OBS rolling video buffer** — uses FFmpeg's Windows GPU Desktop Duplication (`ddagrab` + `h264_nvenc`, auto-falling back to `libx264` on non-NVIDIA PCs) to keep a 60s rolling buffer in ~50 MB RAM with **zero OBS setup**, muxing your synced voice audio onto `clip.mp4`. *(Optional: switch `backend = "obs"` in `config.toml` if you prefer OBS's replay buffer.)*
 - **Always-on corner pill** (no hotkeys to memorize or clash with Studio):
   - **`●` Status dot** — click to arm/disarm playtest mode (`grey` off, `green` armed, `red` listening, `amber` filing/low RAM, `cyan` filed)
   - **`S` badge** — lights up teal when Roblox Studio's `FeedbackBridge.lua` plugin is connected
@@ -38,11 +39,10 @@ python install.py
 4. Installs the `/feedback` skill to `~/.claude/skills/feedback/SKILL.md`.
 5. Runs `feedback.py check` to verify FFmpeg, Mic, GPU/CPU, RAM, and OBS.
 
-**Prerequisites (2 one-time clicks in OBS Studio + FFmpeg installed):**
-- Install **OBS Studio** and **FFmpeg** (`winget install OBSProject.OBSStudio Gyan.FFmpeg`).
-- In OBS: **Settings -> Output -> Replay Buffer** -> enable it (recommended **60s**, NVENC/hardware encoder).
-- In OBS: **Tools -> WebSocket Server Settings** -> **Enable WebSocket server** (credentials are auto-discovered).
-- In Roblox Studio: restart Studio once after `install.py` so `FeedbackBridge.lua` loads (toggleable in the **Plugins -> Feedback Recorder** toolbar). Ensure **Allow HTTP Requests** is ON in Game Settings for telemetry/pause.
+**Prerequisites (just FFmpeg — no OBS needed!):**
+- Install **FFmpeg** if not already on PATH (`winget install Gyan.FFmpeg`).
+- Restart **Roblox Studio** once after `install.py` so `FeedbackBridge.lua` loads (toggleable in **Plugins -> Feedback Recorder**). Ensure **Allow HTTP Requests** is ON in Game Settings for telemetry/auto-pause.
+- *(Optional)* If you prefer OBS's replay buffer (e.g. for full desktop game audio mixing), set `backend = "obs"` in `config.toml` and enable OBS Replay Buffer + WebSocket Server.
 
 ## Launch
 

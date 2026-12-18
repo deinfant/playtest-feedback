@@ -84,23 +84,30 @@ def cmd_check(cfg_path: str | None) -> int:
         print(f"[Mic]     FAIL -> {exc}")
         ok = False
 
-    # 6. OBS Studio & obs-websocket
-    obs_exe = Path(cfg.obs.executable)
-    print(f"[OBS]     Executable exists: {obs_exe.exists()} ({obs_exe})")
-    print(f"[OBS]     WebSocket target: {cfg.obs.host}:{cfg.obs.port} (password={'<set>' if cfg.obs.password else '<none>'})")
-    obs = ObsController(cfg.obs)
-    if obs.is_obs_running():
-        try:
-            obs.connect(timeout_sec=3.0)
-            active = obs.is_replay_buffer_active()
-            rec_dir = obs.get_record_directory()
-            print(f"[OBS]     Connected! Replay buffer active: {active} | Record dir: {rec_dir}")
-            obs.shutdown()
-        except Exception as exc:
-            print(f"[OBS]     WARN -> OBS is running but obs-websocket failed: {exc}")
-            print("          Enable in OBS: Tools -> WebSocket Server Settings -> Enable WebSocket server.")
+    # 6. Video backend (FFmpeg built-in ring vs OBS)
+    backend = cfg.recorder.backend.lower()
+    if backend == "obs":
+        obs_exe = Path(cfg.obs.executable)
+        print(f"[Video]   Backend: obs | Executable exists: {obs_exe.exists()} ({obs_exe})")
+        print(f"[OBS]     WebSocket target: {cfg.obs.host}:{cfg.obs.port} (password={'<set>' if cfg.obs.password else '<none>'})")
+        obs = ObsController(cfg.obs)
+        if obs.is_obs_running():
+            try:
+                obs.connect(timeout_sec=3.0)
+                active = obs.is_replay_buffer_active()
+                rec_dir = obs.get_record_directory()
+                print(f"[OBS]     Connected! Replay buffer active: {active} | Record dir: {rec_dir}")
+                obs.shutdown()
+            except Exception as exc:
+                print(f"[OBS]     WARN -> OBS is running but obs-websocket failed: {exc}")
+                print("          Enable in OBS: Tools -> WebSocket Server Settings -> Enable WebSocket server.")
+        else:
+            print("[OBS]     Not running right now (will auto-launch minimized when playtest mode starts).")
     else:
-        print("[OBS]     Not running right now (will auto-launch minimized when playtest mode starts).")
+        print(
+            f"[Video]   Backend: ffmpeg (built-in ddagrab rolling ring, {cfg.recorder.buffer_sec}s @ "
+            f"{cfg.recorder.fps}fps, encoder={cfg.recorder.encoder}, no OBS required!)"
+        )
 
     # 7. Active window routing
     routed = route_project(cfg)

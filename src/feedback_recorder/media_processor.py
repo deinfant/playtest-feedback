@@ -87,6 +87,24 @@ def _build_ffmetadata(speech_start_sec: float, total_duration_sec: float) -> str
     return "\n".join(lines) + "\n"
 
 
+def _has_audio_stream(video_path: Path) -> bool:
+    _, ffprobe = find_ffmpeg()
+    cmd = [
+        ffprobe,
+        "-v",
+        "error",
+        "-select_streams",
+        "a",
+        "-show_entries",
+        "stream=index",
+        "-of",
+        "csv=p=0",
+        str(video_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode == 0 and bool(res.stdout.strip())
+
+
 def cut_replay_clip(
     source_replay: Path,
     out_mp4: Path,
@@ -96,7 +114,8 @@ def cut_replay_clip(
 ) -> tuple[float, float]:
     """Trim source_replay to the last `keep_last_sec` seconds and save to `out_mp4`.
 
-    Also embeds a 'Speech Start' chapter marker.
+    Also embeds a 'Speech Start' chapter marker, and muxes `mic_wav` aligned to
+    `speech_start_in_clip` when the source video has no audio track (e.g. FFmpeg ddagrab).
     Returns (clip_duration_sec, speech_start_in_clip_sec).
     """
     ffmpeg, _ = find_ffmpeg()
@@ -108,33 +127,71 @@ def cut_replay_clip(
     meta_path = out_mp4.with_suffix(".ffmeta")
     meta_path.write_text(_build_ffmetadata(speech_start_in_clip, clip_dur), encoding="utf-8")
 
+    mux_mic = bool(mic_wav and mic_wav.exists() and not _has_audio_stream(source_replay))
+
     try:
-        # Fast stream copy when cutting from OBS replay (usually MKV/MP4 H.264/HEVC + AAC)
-        cmd = [
-            ffmpeg,
-            "-y",
-            "-v",
-            "error",
-            "-ss",
-            f"{trim_start:.3f}",
-            "-i",
-            str(source_replay),
-            "-i",
-            str(meta_path),
-            "-map",
-            "0:v:0",
-            "-map",
-            "0:a?",
-            "-map_metadata",
-            "1",
-            "-map_chapters",
-            "1",
-            "-c",
-            "copy",
-            "-movflags",
-            "+faststart",
-            str(out_mp4),
-        ]
+        if mux_mic and mic_wav is not None:
+            delay_ms = max(0, int(round(speech_start_in_clip * 1000)))
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{trim_start:.3f}",
+                "-i",
+                str(source_replay),
+                "-i",
+                str(mic_wav),
+                "-i",
+                str(meta_path),
+                "-filter_complex",
+                f"[1:a]adelay={delay_ms}|{delay_ms},apad[aud]",
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aud]",
+                "-map_metadata",
+                "2",
+                "-map_chapters",
+                "2",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "128k",
+                "-shortest",
+                "-movflags",
+                "+faststart",
+                str(out_mp4),
+            ]
+        else:
+            cmd = [
+                ffmpeg,
+                "-y",
+                "-v",
+                "error",
+                "-ss",
+                f"{trim_start:.3f}",
+                "-i",
+                str(source_replay),
+                "-i",
+                str(meta_path),
+                "-map",
+                "0:v:0",
+                "-map",
+                "0:a?",
+                "-map_metadata",
+                "1",
+                "-map_chapters",
+                "1",
+                "-c",
+                "copy",
+                "-movflags",
+                "+faststart",
+                str(out_mp4),
+            ]
         res = subprocess.run(cmd, capture_output=True, text=True)
         if res.returncode != 0:
             # Fallback to quick re-encode if container/codec isn't MP4 stream-copy compatible

@@ -10,6 +10,17 @@ projects_root = "~/robloxProjects"
 delete_raw_replay_after_cut = false
 retention_days = 0
 
+[recorder]
+# "ffmpeg" = built-in zero-OBS rolling ring buffer (ddagrab + NVENC, auto CPU fallback)
+# "obs"    = optional OBS Studio replay buffer over obs-websocket
+backend = "ffmpeg"
+fps = 30
+buffer_sec = 60
+segment_sec = 4
+monitor_index = 0
+encoder = "auto"
+quality_cq = 24
+
 [obs]
 executable = "C:/Program Files/obs-studio/bin/64bit/obs64.exe"
 host = "127.0.0.1"

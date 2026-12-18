@@ -18,12 +18,13 @@ import pystray
 
 from .config import AppConfig, load_config
 from .digest import generate_digest
+from .ffmpeg_buffer import FfmpegRingBuffer
 from .item_filer import FiledItem, append_annotation_to_note, file_feedback_item
 from .obs_controller import ObsController, ReplaySaveResult
 from .overlay_ui import NoteModalResult, StatusOverlay
 from .ram_guard import MemorySnapshot, RamGuard
 from .roblox_state import RobloxTelemetryServer, collect_project_state
-from .voice_trigger import LocalTranscriber, Utterance, VoiceTriggerListener
+from .voice_trigger import LocalTranscriber, Utterance, VoiceTriggerListener, write_wav
 from .window_router import RoutedProject, route_project
 
 log = logging.getLogger(__name__)
@@ -42,8 +43,11 @@ class FeedbackApp:
         self.cfg = cfg
         self._start_armed = start_armed
         self._no_obs = no_obs
+        self._is_ffmpeg_backend = cfg.recorder.backend.lower() != "obs"
 
-        self.obs = ObsController(cfg.obs)
+        self.obs: FfmpegRingBuffer | ObsController = (
+            FfmpegRingBuffer(cfg.recorder) if self._is_ffmpeg_backend else ObsController(cfg.obs)
+        )
         self.overlay = StatusOverlay(
             cfg.ui,
             on_toggle_armed=self.toggle_armed,
@@ -324,6 +328,7 @@ class FeedbackApp:
                     tone_override=res.tone_override,
                     extra_capture_frame=shot_path if shot_path.exists() else None,
                     annotated_source_path=res.annotated_path,
+                    cleanup_raw_replay=self._is_ffmpeg_backend,
                 )
                 self._record_filed(filed, proj.inbox_dir, show_circle_btn=False, resume_hint=(did_pause and not resumed_ok))
             finally:
@@ -438,20 +443,36 @@ class FeedbackApp:
 
         if not transcript.is_valid:
             log.info("Discarded trigger (%s): %r", transcript.discard_reason, transcript.text)
-            if raw_replay_path and self.cfg.general.delete_raw_replay_after_cut:
+            if raw_replay_path and (self._is_ffmpeg_backend or self.cfg.general.delete_raw_replay_after_cut):
                 raw_replay_path.unlink(missing_ok=True)
             return
 
-        filed = file_feedback_item(
-            cfg=self.cfg,
-            project=project,
-            raw_replay_path=raw_replay_path,
-            replay_saved_at=replay_saved_at,
-            speech_started_at=utt.started_at,
-            transcript=transcript,
-            state=state,
-            is_silent=False,
-        )
+        # Write temp mic WAV so FFmpeg-mode clips get synced voice audio
+        tmp_mic_wav: Optional[Path] = None
+        if self._is_ffmpeg_backend and raw_replay_path is not None:
+            try:
+                tmp_mic_wav = raw_replay_path.with_suffix(".mic.wav")
+                write_wav(tmp_mic_wav, utt.audio_f32, sample_rate=utt.sample_rate)
+            except Exception as exc:
+                log.debug("Could not write temp mic WAV: %s", exc)
+                tmp_mic_wav = None
+
+        try:
+            filed = file_feedback_item(
+                cfg=self.cfg,
+                project=project,
+                raw_replay_path=raw_replay_path,
+                replay_saved_at=replay_saved_at,
+                speech_started_at=utt.started_at,
+                transcript=transcript,
+                state=state,
+                is_silent=False,
+                mic_wav=tmp_mic_wav,
+                cleanup_raw_replay=self._is_ffmpeg_backend,
+            )
+        finally:
+            if tmp_mic_wav is not None:
+                tmp_mic_wav.unlink(missing_ok=True)
         self._record_filed(filed, project.inbox_dir, show_circle_btn=True)
 
     def _handle_silent_job(self, mark_time: float, project: RoutedProject, state: dict) -> None:
@@ -477,6 +498,7 @@ class FeedbackApp:
             transcript=None,
             state=state,
             is_silent=True,
+            cleanup_raw_replay=self._is_ffmpeg_backend,
         )
         self._record_filed(filed, project.inbox_dir, show_circle_btn=True)
 

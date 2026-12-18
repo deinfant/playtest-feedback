@@ -124,10 +124,10 @@ def main() -> int:
         subprocess.run([str(venv_py), str(ROOT / "feedback.py"), "check"])
 
     print("\nDone! Next steps:")
-    print("  1. In OBS: Settings -> Output -> enable Replay Buffer (60s, NVENC).")
-    print("  2. In OBS: Tools -> WebSocket Server Settings -> Enable WebSocket server.")
-    print("  3. Restart Roblox Studio (if open) so FeedbackBridge.lua loads in Plugins.")
-    print("  4. Double-click start_feedback.vbs (or start_feedback.bat) to start playtesting!")
+    print("  1. Make sure FFmpeg is installed (`winget install Gyan.FFmpeg` if `check` reported missing).")
+    print("  2. Restart Roblox Studio (if open) so FeedbackBridge.lua loads in Plugins.")
+    print("  3. Double-click start_feedback.vbs (or start_feedback.bat) — zero OBS setup needed!")
+    print("     (Optional: set backend = \"obs\" in config.toml if you prefer OBS's replay buffer.)")
     return 0
 
 

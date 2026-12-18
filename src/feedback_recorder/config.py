@@ -34,6 +34,19 @@ class GeneralConfig:
 
 
 @dataclass
+class RecorderConfig:
+    # "ffmpeg" (built-in ddagrab rolling ring, zero OBS setup!) or "obs" (OBS replay buffer)
+    backend: str = "ffmpeg"
+    fps: int = 30
+    buffer_sec: int = 60
+    segment_sec: int = 4
+    monitor_index: int = 0
+    # "auto" (NVENC on NVIDIA, CPU libx264 fallback), "nvenc", or "cpu"
+    encoder: str = "auto"
+    quality_cq: int = 24
+
+
+@dataclass
 class ObsConfig:
     executable: str = "C:/Program Files/obs-studio/bin/64bit/obs64.exe"
     host: str = "127.0.0.1"
@@ -115,6 +128,7 @@ class RobloxConfig:
 @dataclass
 class AppConfig:
     general: GeneralConfig = field(default_factory=GeneralConfig)
+    recorder: RecorderConfig = field(default_factory=RecorderConfig)
     obs: ObsConfig = field(default_factory=ObsConfig)
     audio: AudioConfig = field(default_factory=AudioConfig)
     whisper: WhisperConfig = field(default_factory=WhisperConfig)
@@ -168,6 +182,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     general.fallback_inbox = general.fallback_inbox.expanduser()
     general.projects_root = general.projects_root.expanduser()
 
+    recorder = _merge_dataclass(RecorderConfig, raw.get("recorder"))
     obs = _merge_dataclass(ObsConfig, raw.get("obs"))
     # Auto-discover obs-websocket port & password when left at default
     discovered = discover_obs_websocket_settings()
@@ -199,6 +214,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
 
     return AppConfig(
         general=general,
+        recorder=recorder,
         obs=obs,
         audio=audio,
         whisper=whisper,
