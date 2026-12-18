@@ -136,6 +136,13 @@ class StatusOverlay:
     def show_toast(self, text: str, duration_sec: Optional[float] = None, show_circle_btn: bool = False) -> None:
         self._cmd_q.put(("toast", text, duration_sec or self.cfg.toast_duration_sec, show_circle_btn))
 
+    def set_live_caption(self, text: str, style: str = "heard", duration_sec: Optional[float] = None) -> None:
+        """Show obvious live speech registration feedback right under the corner pill.
+
+        style: "listening" (stays until changed), "transcribing", "heard", "ignored", or "clear".
+        """
+        self._cmd_q.put(("live_caption", text, style, duration_sec))
+
     def open_note_modal(
         self,
         image_path: Path,
@@ -356,16 +363,27 @@ class StatusOverlay:
             if dot_canvas and dot_oval is not None:
                 dot_canvas.itemconfig(dot_oval, fill=color, outline=outline)
 
-        def show_toast_now(text: str, duration_sec: float, show_circle_btn: bool) -> None:
+        def show_toast_now(
+            text: str,
+            duration_sec: Optional[float],
+            show_circle_btn: bool,
+            border_color: str = "#364152",
+            text_color: str = "#f0f4f8",
+        ) -> None:
             nonlocal toast_hide_after_id
-            if not toast_win or not toast_label or not text:
+            if not toast_win or not toast_label:
                 return
             if toast_hide_after_id is not None:
                 try:
                     root.after_cancel(toast_hide_after_id)
                 except Exception:
                     pass
-            toast_label.config(text=text)
+                toast_hide_after_id = None
+            if not text:
+                toast_win.withdraw()
+                return
+            toast_win.configure(highlightbackground=border_color)
+            toast_label.config(text=text, fg=text_color)
             if toast_circle_btn is not None:
                 if show_circle_btn:
                     toast_circle_btn.pack(side="left", padx=(8, 0))
@@ -378,7 +396,8 @@ class StatusOverlay:
             toast_win.geometry(f"{tw}x{th}+{tx}+{ty}")
             toast_win.deiconify()
             _style_hud_window(toast_win)
-            toast_hide_after_id = root.after(int(duration_sec * 1000), toast_win.withdraw)
+            if duration_sec is not None and duration_sec > 0:
+                toast_hide_after_id = root.after(int(duration_sec * 1000), toast_win.withdraw)
 
         # --- 3. Unified Circle + Type Modal (auto-pauses Studio while open) ---
         def open_unified_modal(
@@ -728,6 +747,18 @@ class StatusOverlay:
                             show_toast_now(cmd[1], self.cfg.toast_duration_sec, bool(cmd[2]))
                     elif kind == "toast":
                         show_toast_now(cmd[1], float(cmd[2]), bool(cmd[3]))
+                    elif kind == "live_caption":
+                        txt, sty, dur = cmd[1], cmd[2], cmd[3]
+                        if sty == "clear" or not txt:
+                            show_toast_now("", None, False)
+                        elif sty == "listening":
+                            show_toast_now(txt, None, False, border_color="#ff3b4e", text_color="#ff8a95")
+                        elif sty == "transcribing":
+                            show_toast_now(txt, None, False, border_color="#f59e0b", text_color="#fcd34d")
+                        elif sty == "ignored":
+                            show_toast_now(txt, dur or 2.5, False, border_color="#475569", text_color="#94a3b8")
+                        else:
+                            show_toast_now(txt, dur or 4.5, False, border_color="#00e5ff", text_color="#e0faff")
                     elif kind == "note_modal":
                         open_unified_modal(cmd[1], cmd[2], cmd[3], bool(cmd[4]), cmd[5], cmd[6])
             except queue.Empty:

@@ -19,7 +19,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 sys.path.insert(0, str(ROOT / "src"))
 
-from feedback_recorder.app import run_app  # noqa: E402
+from feedback_recorder.app import run_app, sync_session_speech_spans  # noqa: E402
 from feedback_recorder.config import load_config  # noqa: E402
 from feedback_recorder.digest import generate_digest  # noqa: E402
 from feedback_recorder.item_filer import append_annotation_to_note, file_feedback_item  # noqa: E402
@@ -30,7 +30,7 @@ from feedback_recorder.ram_guard import get_memory_snapshot  # noqa: E402
 from feedback_recorder.roblox_state import collect_project_state  # noqa: E402
 from feedback_recorder.session_model import PlaytestSession  # noqa: E402
 from feedback_recorder.timeline_review import open_timeline_review  # noqa: E402
-from feedback_recorder.voice_trigger import register_cuda_dll_dirs, resolve_input_device  # noqa: E402
+from feedback_recorder.voice_trigger import LocalTranscriber, register_cuda_dll_dirs, resolve_input_device  # noqa: E402
 from feedback_recorder.window_router import route_project  # noqa: E402
 
 
@@ -223,6 +223,11 @@ def cmd_review(cfg_path: str | None, session_dir_str: str | None) -> int:
             print(f"No recorded session with session.mkv found in {sroot}")
             return 1
     session = PlaytestSession.load(sdir)
+    if not any(m.source == "voice" for m in session.markers) and session.mic_wav_path.exists():
+        print("Syncing speech from mic.wav onto timeline...")
+        tr = LocalTranscriber(cfg.whisper)
+        n = sync_session_speech_spans(cfg, tr, session)
+        print(f"Aligned {n} speech spans.")
     print(f"Opening Timeline Review for {session.session_id} ({len(session.markers)} pins)...")
     open_timeline_review(parent=None, cfg=cfg, session=session)
     return 0

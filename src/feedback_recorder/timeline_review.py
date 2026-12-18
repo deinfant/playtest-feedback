@@ -193,17 +193,53 @@ def open_timeline_review(
     topbar.pack(fill="x")
     tk.Label(
         topbar,
-        text=f"Playtest Session • {session.project_name} • {_fmt_mmss(total_dur)}",
+        text=f"Playtest Timeline • {_fmt_mmss(total_dur)}",
         fg="#f0f4f8",
         bg="#181c24",
         font=("Segoe UI", 11, "bold"),
     ).pack(side="left")
+
+    # Project selector so unmatched Roblox places can be aimed at any project inbox in 1 click
+    project_choices: dict[str, tuple[Optional[Path], Path]] = {
+        session.project_name: (session.project_root, session.inbox_dir)
+    }
+    for rule in cfg.projects:
+        project_choices[rule.name] = (rule.path, rule.path / cfg.general.inbox_subpath)
+    if cfg.general.projects_root.exists():
+        for folder in sorted(cfg.general.projects_root.iterdir()):
+            if folder.is_dir() and not folder.name.startswith(".") and folder.name.lower() != "feedback":
+                project_choices.setdefault(folder.name, (folder, folder / cfg.general.inbox_subpath))
+
+    tk.Label(topbar, text="  Project:", fg="#94a3b8", bg="#181c24", font=("Segoe UI", 9)).pack(side="left", padx=(10, 4))
+    proj_var = tk.StringVar(value=session.project_name)
+
+    def on_project_change(new_name: str) -> None:
+        root_p, inbox_p = project_choices[new_name]
+        session.project_name = new_name
+        session.project_root = root_p
+        session.inbox_dir = inbox_p
+        session.save()
+        status_lbl.config(text=f"Export target -> {inbox_p}")
+
+    proj_menu = tk.OptionMenu(topbar, proj_var, *sorted(project_choices.keys()), command=on_project_change)
+    proj_menu.config(
+        bg="#222834",
+        fg="#f0f4f8",
+        activebackground="#323b4d",
+        activeforeground="#ffffff",
+        highlightthickness=0,
+        relief="flat",
+        font=("Segoe UI", 8, "bold"),
+    )
+    proj_menu["menu"].config(bg="#1d222c", fg="#f0f4f8")
+    proj_menu.pack(side="left")
+
     status_lbl = tk.Label(
         topbar,
-        text="Click any pin or scrub the timeline • Drag on frame to circle",
+        text="Cyan bars = speech synced to footage • Green ticks = manual pins • Drag frame to circle",
         fg="#94a3b8",
         bg="#181c24",
-        font=("Segoe UI", 9),
+        font=("Segoe UI", 8),
     )
     status_lbl.pack(side="right")
 
@@ -220,13 +256,28 @@ def open_timeline_review(
 
     # --- Video + Circle Canvas ---
     canvas_wrap = tk.Frame(left, bg="#090b0f", highlightbackground="#293140", highlightthickness=1)
-    canvas_wrap.pack(pady=(0, 8))
+    canvas_wrap.pack(pady=(0, 6))
     video_canvas = tk.Canvas(canvas_wrap, width=cw, height=ch, bg="#090b0f", highlightthickness=0, cursor="crosshair")
     video_canvas.pack()
     img_item = video_canvas.create_image(0, 0, anchor="nw")
 
+    # Live synced caption bar: always shows what you were saying at the current footage timestamp!
+    caption_bar = tk.Label(
+        left,
+        text="💬 (no speech at this timestamp)",
+        fg="#cbd5e1",
+        bg="#161b24",
+        font=("Segoe UI", 9),
+        anchor="w",
+        padx=10,
+        pady=5,
+        wraplength=max(480, cw - 20),
+        justify="left",
+    )
+    caption_bar.pack(fill="x", pady=(0, 6))
+
     # --- Timeline Bar Canvas ---
-    tl_h = 46
+    tl_h = 54
     tl_canvas = tk.Canvas(left, height=tl_h, bg="#181c24", highlightbackground="#2c3444", highlightthickness=1, cursor="hand2")
     tl_canvas.pack(fill="x", pady=(0, 6))
 
@@ -287,35 +338,76 @@ def open_timeline_review(
             return pad + (max(0.0, min(total_dur, t)) / total_dur) * usable
 
         # Base track
-        tl_canvas.create_rectangle(pad, 18, w - pad, 30, fill="#242b38", outline="")
+        tl_canvas.create_rectangle(pad, 20, w - pad, 34, fill="#242b38", outline="")
 
-        # Selected marker clip window highlight
+        # Selected marker clip export window highlight
         sel = get_selected()
         if sel is not None:
             x0 = t_to_x(sel.clip_start_sec)
             x1 = t_to_x(sel.clip_end_sec)
-            tl_canvas.create_rectangle(x0, 14, max(x0 + 3, x1), 34, fill="#1f4d3a", outline="#2ecc71", width=1)
+            tl_canvas.create_rectangle(x0, 14, max(x0 + 3, x1), 40, fill="#1a3d33", outline="#2ecc71", width=1)
 
-        # All marker pins
+        # Draw speech spans first (cyan commentary bars aligned to the exact footage!)
+        for idx, m in enumerate(session.markers):
+            is_sel = idx == state["selected_idx"]
+            if m.source == "voice" and (m.speech_end_sec - m.speech_start_sec) > 0.25:
+                sx0 = t_to_x(m.speech_start_sec)
+                sx1 = max(sx0 + 4, t_to_x(m.speech_end_sec))
+                fill = "#00e5ff" if (is_sel and m.keep) else ("#0b8ca3" if m.keep else "#324854")
+                tl_canvas.create_rectangle(
+                    sx0,
+                    22,
+                    sx1,
+                    32,
+                    fill=fill,
+                    outline="#ffffff" if is_sel else "",
+                    width=1,
+                )
+
+        # Draw pinpoint markers on top (manual pins = green, auto Studio events = amber, voice focus = cyan dot)
         for idx, m in enumerate(session.markers):
             mx = t_to_x(m.focus_time_sec)
+            is_sel = idx == state["selected_idx"]
             if m.source == "auto_event" and not m.keep:
-                color = "#8c6d1f"
+                color = "#a17c22"
             elif m.source == "voice":
                 color = "#00e5ff" if m.keep else "#3d5563"
             else:
                 color = "#2ecc71" if m.keep else "#3d5563"
-            is_sel = idx == state["selected_idx"]
             r = 6 if is_sel else 4
-            tl_canvas.create_line(mx, 8, mx, 38, fill=color, width=2 if is_sel else 1)
-            tl_canvas.create_oval(
-                mx - r, 24 - r, mx + r, 24 + r, fill=color, outline="#ffffff" if is_sel else "#11141a", width=1
-            )
+            if m.source != "voice" or is_sel:
+                tl_canvas.create_line(mx, 8, mx, 46, fill=color, width=2 if is_sel else 1)
+                tl_canvas.create_oval(
+                    mx - r, 27 - r, mx + r, 27 + r, fill=color, outline="#ffffff" if is_sel else "#11141a", width=1
+                )
 
         # Current playhead
         cx = t_to_x(state["current_t"])
         tl_canvas.create_line(cx, 3, cx, tl_h - 3, fill="#ffffff", width=2)
         tl_canvas.create_polygon(cx - 5, 3, cx + 5, 3, cx, 10, fill="#ffffff")
+
+    def update_live_caption_for_time(t: float) -> None:
+        # Show the spoken segment covering timestamp `t` (with 0.4s grace window)
+        matched: Optional[SessionMarker] = None
+        for m in session.markers:
+            if m.source == "voice" and m.text:
+                s0 = min(m.speech_start_sec, m.time_sec)
+                s1 = max(m.speech_end_sec, m.time_sec + 1.5)
+                if (s0 - 0.4) <= t <= (s1 + 0.4):
+                    matched = m
+                    break
+        if matched is not None:
+            caption_bar.config(
+                text=f"💬 [{_fmt_mmss(matched.speech_start_sec)}–{_fmt_mmss(matched.speech_end_sec)}]  \"{matched.text}\"",
+                fg="#e0faff",
+                bg="#132a35",
+            )
+        else:
+            sel = get_selected()
+            if sel is not None and sel.source != "voice" and abs(t - sel.focus_time_sec) <= 1.0 and sel.text:
+                caption_bar.config(text=f"⚑ [{_fmt_mmss(sel.focus_time_sec)}]  {sel.text}", fg="#d1fae5", bg="#132b22")
+            else:
+                caption_bar.config(text="💬 (silent moment — scrub over any cyan bar to read matching speech)", fg="#64748b", bg="#161b24")
 
     def render_frame_now(t: float) -> None:
         t = max(0.0, min(total_dur, t))
@@ -326,6 +418,7 @@ def open_timeline_review(
             photo = ImageTk.PhotoImage(img)
             video_canvas.itemconfig(img_item, image=photo)
             state["photo_ref"] = photo
+        update_live_caption_for_time(t)
         redraw_strokes()
         redraw_timeline()
 
@@ -394,11 +487,21 @@ def open_timeline_review(
         frac = max(0.0, min(1.0, (ev.x - pad) / float(usable)))
         t = frac * total_dur
         if not dragging:
-            # Snap to a nearby pin if clicked within ~10 pixels
+            # 1. Snap to a nearby pinpoint marker if clicked within ~9 pixels
             for idx, m in enumerate(session.markers):
                 mx = pad + (m.focus_time_sec / total_dur) * usable
                 if abs(ev.x - mx) <= 9:
                     select_marker(idx)
+                    return
+            # 2. Or select the speech span clicked inside [speech_start .. speech_end] (keeping exact clicked time!)
+            for idx, m in enumerate(session.markers):
+                if m.source == "voice" and m.speech_start_sec <= t <= m.speech_end_sec:
+                    state["selected_idx"] = idx
+                    marker_lb.selection_clear(0, "end")
+                    marker_lb.selection_set(idx)
+                    marker_lb.see(idx)
+                    sync_editor()
+                    seek_to(t, debounce=False)
                     return
         seek_to(t, debounce=dragging)
 

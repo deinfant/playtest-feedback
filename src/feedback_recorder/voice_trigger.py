@@ -173,6 +173,82 @@ class LocalTranscriber:
         with self._lock:
             self._model = None
 
+    def transcribe_full_session(self, wav_path: Path) -> list[dict]:
+        """Fast full-session GPU transcription on mic.wav for unclipped footage-aligned speech spans."""
+        if not wav_path.exists() or wav_path.stat().st_size <= 128:
+            return []
+        self.load()
+        assert self._model is not None
+        with wave.open(str(wav_path), "rb") as wf:
+            raw = wf.readframes(wf.getnframes())
+            sr = wf.getframerate()
+        if not raw:
+            return []
+        audio_f32 = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if sr != 16000 or len(audio_f32) < 4000:
+            return []
+
+        segments_iter, _info = self._model.transcribe(
+            audio_f32,
+            language=self.cfg.language or None,
+            beam_size=5,
+            word_timestamps=True,
+            vad_filter=True,
+            vad_parameters={"min_silence_duration_ms": 900, "speech_pad_ms": 250},
+            condition_on_previous_text=False,
+        )
+        raw_segs: list[dict] = []
+        for seg in segments_iter:
+            txt = (seg.text or "").strip()
+            if not txt:
+                continue
+            nsp = float(getattr(seg, "no_speech_prob", 0.0))
+            if txt.lower() in HALLUCINATION_PHRASES or (nsp > self.cfg.max_no_speech_prob and len(txt.split()) <= 3):
+                continue
+            # Use exact word boundaries so silent gaps never inflate span start/end
+            seg_start = float(seg.words[0].start) if seg.words else float(seg.start)
+            seg_end = float(seg.words[-1].end) if seg.words else float(seg.end)
+            words = [
+                {
+                    "word": (w.word or "").strip(),
+                    "start": round(float(w.start) - seg_start, 3),
+                    "end": round(float(w.end) - seg_start, 3),
+                    "abs_start": round(float(w.start), 3),
+                    "abs_end": round(float(w.end), 3),
+                    "probability": round(float(getattr(w, "probability", 1.0)), 3),
+                }
+                for w in (seg.words or [])
+            ]
+            raw_segs.append(
+                {
+                    "start": round(seg_start, 3),
+                    "end": round(seg_end, 3),
+                    "text": txt,
+                    "words": words,
+                }
+            )
+
+        # Merge adjacent segments separated by < 1.2s pause into cohesive commentary spans (up to ~18s)
+        merged: list[dict] = []
+        for seg in raw_segs:
+            if (
+                merged
+                and (seg["start"] - merged[-1]["end"]) <= 1.2
+                and (seg["end"] - merged[-1]["start"]) <= 18.0
+            ):
+                prev = merged[-1]
+                prev["text"] = (prev["text"] + " " + seg["text"]).strip()
+                prev["end"] = seg["end"]
+                base = prev["start"]
+                for w in seg["words"]:
+                    w_copy = dict(w)
+                    w_copy["start"] = round(w["abs_start"] - base, 3)
+                    w_copy["end"] = round(w["abs_end"] - base, 3)
+                    prev["words"].append(w_copy)
+            else:
+                merged.append(seg)
+        return merged
+
     def transcribe(
         self,
         audio_f32: np.ndarray,
@@ -376,8 +452,8 @@ class VoiceTriggerListener:
     def _process_loop(self) -> None:
         assert self._vad is not None
         frame_ms = (self.FRAME_SAMPLES / float(self.cfg.sample_rate)) * 1000.0
-        # Keep ~320 ms of pre-speech audio so the very first syllable is never clipped
-        pre_frames = collections.deque(maxlen=max(4, int(320.0 / frame_ms)))
+        # Keep ~800 ms of pre-speech audio so the first word ("note...", etc.) is NEVER clipped!
+        pre_frames = collections.deque(maxlen=max(12, int(800.0 / frame_ms)))
         pending_speech_frames: list[np.ndarray] = []
         active_frames: list[np.ndarray] = []
 

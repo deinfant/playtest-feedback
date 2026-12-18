@@ -17,6 +17,8 @@ class SessionMarker:
     focus_time_sec: float
     clip_start_sec: float
     clip_end_sec: float
+    speech_start_sec: float = 0.0
+    speech_end_sec: float = 0.0
     source: str = "button"  # "voice" | "button" | "timeline" | "auto_event"
     text: str = ""
     tone: str = "auto"  # "auto" | "problem" | "praise" | "idea" | "note"
@@ -34,6 +36,8 @@ class SessionMarker:
         time_sec: float,
         pre_roll_sec: float = 20.0,
         post_roll_sec: float = 5.0,
+        speech_start_sec: Optional[float] = None,
+        speech_end_sec: Optional[float] = None,
         source: str = "button",
         text: str = "",
         tone: str = "auto",
@@ -43,12 +47,16 @@ class SessionMarker:
         event_label: str = "",
     ) -> "SessionMarker":
         t = max(0.0, round(time_sec, 3))
+        sp_start = t if speech_start_sec is None else max(0.0, round(speech_start_sec, 3))
+        sp_end = t if speech_end_sec is None else max(sp_start, round(speech_end_sec, 3))
         return cls(
             id=uuid.uuid4().hex[:8],
             time_sec=t,
             focus_time_sec=t,
-            clip_start_sec=max(0.0, round(t - pre_roll_sec, 3)),
-            clip_end_sec=round(t + post_roll_sec, 3),
+            clip_start_sec=max(0.0, round(sp_start - pre_roll_sec, 3)),
+            clip_end_sec=round(sp_end + post_roll_sec, 3),
+            speech_start_sec=sp_start,
+            speech_end_sec=sp_end,
             source=source,
             text=text.strip(),
             tone=tone,
@@ -109,7 +117,12 @@ class PlaytestSession:
         jpath = session_dir / "session.json" if session_dir.is_dir() else session_dir
         data = json.loads(jpath.read_text(encoding="utf-8"))
         sdir = jpath.parent
-        markers = [SessionMarker(**m) for m in data.get("markers", [])]
+        markers: list[SessionMarker] = []
+        for raw_m in data.get("markers", []):
+            m_dict = dict(raw_m)
+            m_dict.setdefault("speech_start_sec", m_dict.get("time_sec", 0.0))
+            m_dict.setdefault("speech_end_sec", m_dict.get("time_sec", 0.0))
+            markers.append(SessionMarker(**m_dict))
         return cls(
             session_id=data["session_id"],
             session_dir=sdir,

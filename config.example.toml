@@ -40,8 +40,8 @@ min_speech_ms = 350
 min_rms = 0.008
 silence_end_ms = 1500
 max_speech_sec = 45.0
-start_word_enabled = true
-start_words = ["note", "mark", "bug", "pin"]
+start_word_enabled = false
+start_words = ["note", "notes", "mark", "bug", "pin"]
 ignore_during_discord_call = false
 
 [whisper]

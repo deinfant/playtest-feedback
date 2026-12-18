@@ -40,6 +40,74 @@ def _fmt_timer(sec: float) -> str:
     return f"{sec // 60:02d}:{sec % 60:02d}"
 
 
+def sync_session_speech_spans(
+    cfg: AppConfig,
+    transcriber: LocalTranscriber,
+    sess: PlaytestSession,
+) -> int:
+    """Run fast full-track Whisper on mic.wav to create unclipped footage-aligned speech spans.
+
+    Preserves all manual button/timeline pins and Studio auto-events, and inherits the nearest
+    captured Roblox state snapshot for each aligned speech span.
+    """
+    if not sess.mic_wav_path.exists() or sess.mic_wav_path.stat().st_size <= 128:
+        return 0
+
+    segments = transcriber.transcribe_full_session(sess.mic_wav_path)
+    if not segments:
+        return 0
+
+    # Keep any live state snapshots so full-track spans inherit game state at that timestamp
+    live_states: list[tuple[float, dict]] = [
+        (m.time_sec, m.state) for m in sess.markers if m.state
+    ]
+    non_voice = [m for m in sess.markers if m.source != "voice"]
+
+    def nearest_state(t: float) -> dict:
+        if not live_states:
+            return {}
+        best_t, best_st = min(live_states, key=lambda pair: abs(pair[0] - t))
+        return dict(best_st) if abs(best_t - t) <= 15.0 else {}
+
+    new_voice: list[SessionMarker] = []
+    for seg in segments:
+        s_start = float(seg["start"])
+        s_end = float(seg["end"])
+        txt = str(seg["text"]).strip()
+        if cfg.audio.start_word_enabled and cfg.audio.start_words:
+            import re
+
+            toks = re.findall(r"[a-z0-9']+", txt.lower())
+            allowed = {w.lower() for w in cfg.audio.start_words}
+            if not toks or toks[0] not in allowed:
+                continue
+            txt = re.sub(
+                rf"^\s*{re.escape(toks[0])}(?:\s+(?:here|this|that|it))?[\s,.:-]*",
+                "",
+                txt,
+                flags=re.I,
+            ).strip()
+
+        m = SessionMarker.create(
+            time_sec=s_start,
+            pre_roll_sec=min(cfg.general.pre_roll_sec, 10.0),
+            post_roll_sec=min(cfg.general.post_roll_sec, 3.0),
+            speech_start_sec=s_start,
+            speech_end_sec=s_end,
+            source="voice",
+            text=txt,
+            keep=True,
+            words=seg.get("words", []),
+            state=nearest_state(s_start),
+        )
+        new_voice.append(m)
+
+    sess.markers = sorted(non_voice + new_voice, key=lambda x: x.time_sec)
+    sess.clamp_markers_to_duration()
+    sess.save()
+    return len(new_voice)
+
+
 class FeedbackApp:
     def __init__(self, cfg: AppConfig, start_armed: bool = True, no_obs: bool = False) -> None:
         self.cfg = cfg
@@ -255,6 +323,7 @@ class FeedbackApp:
             self._mic_writer = None
 
         self.listener.set_armed(False)
+        self.overlay.set_live_caption("", style="clear")
         if mic_writer is not None:
             mic_writer.close()
 
@@ -266,12 +335,44 @@ class FeedbackApp:
 
         self.overlay.set_session_status(False, "Ready", 0)
         self._refresh_visual_state()
-        log.info("Playtest session stopped: %s (%.1fs, %d pins)", sess.session_id, sess.duration_sec, len(sess.markers))
 
         if open_review:
+            # Fast (~1s GPU) full-session speech alignment so commentary matches exact footage with zero clipped words
+            if sess.mic_wav_path.exists() and sess.mic_wav_path.stat().st_size > 4000:
+                self.overlay.set_live_caption("… Aligning speech to footage timeline...", style="transcribing")
+                try:
+                    n_spans = sync_session_speech_spans(self.cfg, self.transcriber, sess)
+                    log.info("Aligned %d speech spans onto timeline for %s.", n_spans, sess.session_id)
+                except Exception as exc:
+                    log.warning("Full-session speech alignment failed (%s); using live pins.", exc)
+                finally:
+                    self.overlay.set_live_caption("", style="clear")
+
+            log.info(
+                "Playtest session stopped: %s (%.1fs, %d pins)",
+                sess.session_id,
+                sess.duration_sec,
+                len(sess.markers),
+            )
             self._open_review_window(sess)
+        else:
+            log.info(
+                "Playtest session stopped: %s (%.1fs, %d pins)",
+                sess.session_id,
+                sess.duration_sec,
+                len(sess.markers),
+            )
 
     def _open_review_window(self, sess: PlaytestSession) -> None:
+        if not any(m.source == "voice" for m in sess.markers) and sess.mic_wav_path.exists():
+            self.overlay.set_live_caption("… Aligning speech to footage timeline...", style="transcribing")
+            try:
+                sync_session_speech_spans(self.cfg, self.transcriber, sess)
+            except Exception as exc:
+                log.warning("Speech alignment failed: %s", exc)
+            finally:
+                self.overlay.set_live_caption("", style="clear")
+
         def on_exported(dirs: list[Path], _dig: Optional[Path]) -> None:
             self.overlay.flash_filed(f"Exported {len(dirs)} items -> {sess.project_name}", show_circle_btn=False)
 
@@ -376,10 +477,12 @@ class FeedbackApp:
             self._pending_project = proj
             self._pending_state = st
         self.overlay.set_state("recording")
+        self.overlay.set_live_caption("🎙 Listening...", style="listening")
 
     def _on_utterance_ready(self, utt: Utterance) -> None:
         sess = self._session
         if sess is None:
+            self.overlay.set_live_caption("", style="clear")
             self._refresh_visual_state()
             return
         with self._lock:
@@ -391,6 +494,7 @@ class FeedbackApp:
             )
             self._pending_project = None
             self._pending_state = {}
+        self.overlay.set_live_caption("… Transcribing...", style="transcribing")
         self._work_q.put(("voice_pin", sess, utt, proj, st))
 
     def _job_worker(self) -> None:
@@ -423,10 +527,16 @@ class FeedbackApp:
         )
         if not tr.is_valid:
             log.debug("Ignored non-trigger speech (%s): %r", tr.discard_reason, tr.text)
+            if tr.discard_reason == "missing_start_word" and tr.text:
+                snip = (tr.text[:38] + "...") if len(tr.text) > 41 else tr.text
+                self.overlay.set_live_caption(f"× No start word: \"{snip}\"", style="ignored", duration_sec=2.5)
+            else:
+                self.overlay.set_live_caption("", style="clear")
             return
 
         t_sec = self._session_time_for(utt.started_at)
-        speech_dur = max(2.0, utt.ended_at - utt.started_at)
+        t_end = max(t_sec, self._session_time_for(utt.ended_at))
+        speech_dur = max(1.5, t_end - t_sec)
         words_json = [
             {"word": w.word, "start": round(w.start, 3), "end": round(w.end, 3), "probability": round(w.probability, 3)}
             for w in tr.words
@@ -435,8 +545,10 @@ class FeedbackApp:
             self._maybe_update_project(sess, proj)
             marker = SessionMarker.create(
                 time_sec=t_sec,
-                pre_roll_sec=self.cfg.general.pre_roll_sec,
-                post_roll_sec=max(self.cfg.general.post_roll_sec, speech_dur + 2.0),
+                pre_roll_sec=min(self.cfg.general.pre_roll_sec, 10.0),
+                post_roll_sec=min(self.cfg.general.post_roll_sec, 3.0),
+                speech_start_sec=t_sec,
+                speech_end_sec=t_end,
                 source="voice",
                 text=tr.text,
                 keep=True,
@@ -445,10 +557,10 @@ class FeedbackApp:
             )
             sess.add_marker(marker)
 
-        snippet = (tr.text[:36] + "...") if len(tr.text) > 39 else tr.text
-        toast = f"Pinned {_fmt_timer(t_sec)}: {snippet}" if snippet else f"Pinned {_fmt_timer(t_sec)}"
-        self.overlay.flash_filed(toast, show_circle_btn=False)
-        log.info("Dropped voice pin at %.1fs: %r", t_sec, tr.text)
+        snippet = (tr.text[:48] + "...") if len(tr.text) > 51 else tr.text
+        caption = f"✓ \"{snippet}\"" if snippet else f"✓ Pinned {_fmt_timer(t_sec)}"
+        self.overlay.set_live_caption(caption, style="heard", duration_sec=4.5)
+        log.info("Dropped voice pin at %.1fs-%.1fs: %r", t_sec, t_end, tr.text)
 
     def _on_low_ram(self, snap: MemorySnapshot) -> None:
         self._low_ram_paused = True

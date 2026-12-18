@@ -66,8 +66,8 @@ class AudioConfig:
     min_rms: float = 0.008
     silence_end_ms: int = 1500
     max_speech_sec: float = 45.0
-    start_word_enabled: bool = True
-    start_words: list[str] = field(default_factory=lambda: ["note", "mark", "bug", "pin"])
+    start_word_enabled: bool = False
+    start_words: list[str] = field(default_factory=lambda: ["note", "notes", "mark", "bug", "pin"])
     ignore_during_discord_call: bool = False
 
 

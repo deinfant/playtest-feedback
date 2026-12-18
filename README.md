@@ -7,13 +7,13 @@ Zero-interruption local playtest feedback recorder for Roblox Studio (and any ot
 1. **Start Playtest** (double-click `start_feedback.vbs`, or click **`▶ Playtest`** on the corner pill):
    - Continuously records your screen (`ddagrab` + `h264_nvenc` GPU capture, ~50 MB RAM flat, crash-safe `.mkv` with **1-second keyframes**, auto CPU fallback on non-NVIDIA PCs — **no OBS needed**) + mic audio.
    - Corner pill stays tiny and out of your way: **`● 04:12 | S | Mark | ■ Stop & Review`**.
-2. **Drop pins without breaking flow:**
-   - Say **"note here"** (or **"note the raft is stuck on this house"** / **"mark"**) — Silero VAD + GPU `faster-whisper` transcribes in ~150 ms, blinks cyan, and drops a pin with live Roblox Studio `state.json`.
-   - Or click **`Mark`** on the corner pill for an instant silent pin.
+2. **Just talk naturally (or click `Mark` for exact pinpoint moments):**
+   - **No start word required** — talk naturally while playing. A live status strip right under the pill shows **`🎙 Listening...` → `✓ "<what it heard>"`** so you always know it's registering.
+   - Click **`Mark`** on the corner pill anytime you want an exact split-second pinpoint marker.
    - Roblox Studio deaths & stop changes also appear as subtle auto-event ticks on the timeline (via `FeedbackBridge.lua`).
-3. **Click `■ Stop & Review` → Fast Timeline Review:**
-   - Opens an in-process **PyAV** timeline scrubber (instant frame seeking + prefetched marker frames).
-   - Click any pin or scrub the timeline (`-5s / -1s / .1s / Play`), **drag directly on any frame to circle**, edit/expand your note, set clip In/Out, promote Studio death ticks, or add new pins anywhere.
+3. **Click `■ Stop & Review` → Fast Speech-Synced Timeline Review:**
+   - Runs a ~1-second GPU alignment pass over `mic.wav` so **every spoken phrase appears as a cyan span synced directly to the footage** (alongside your green manual `Mark` pins), and opens an in-process **PyAV** scrubber.
+   - As you scrub or play, a **live synced caption bar** under the video shows exactly what you were saying at that second of footage. Drag on any frame to **circle**, switch target project if needed, edit/delete notes, set clip `In`/`Out`, or add new pins (`+ Pin Here`).
    - Click **`Export X Items -> Inbox`** → parallel FFmpeg `-c copy` cuts each kept clip (`clip.mp4` with synced mic audio, `frames/`, `annotated.png`, `transcript.json`, `state.json`, `note.md`, and `digest.md`) into `<project>/feedback/inbox/` and deletes the raw session `.mkv` once done.
 
 ## What Each Exported Item Contains
