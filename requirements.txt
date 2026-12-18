@@ -1,0 +1,12 @@
+# Core runtime dependencies for Playtest Feedback Recorder
+# Uses faster-whisper (CTranslate2 + ONNX Silero VAD) instead of PyTorch to keep RAM lean (~1-2 GB VRAM, low RAM)
+obsws-python>=1.7.0
+faster-whisper>=1.1.0
+nvidia-cublas-cu12>=12.0.0
+nvidia-cudnn-cu12>=9.0.0
+sounddevice>=0.5.0
+numpy>=1.26.0
+psutil>=6.0.0
+pynput>=1.7.7
+pystray>=0.19.5
+Pillow>=10.0.0

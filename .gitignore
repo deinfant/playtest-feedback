@@ -1,0 +1,15 @@
+# Local virtual environment & Python cache
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Personal config, private brief & local captured feedback
+config.toml
+BRIEF.md
+roblox/WanderjahreFeedbackReporter.luau
+inbox/
+*.log
+*.mp4
+*.mkv
+*.wav

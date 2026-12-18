@@ -1,0 +1,84 @@
+# Playtest Feedback Recorder — portable template config
+# Copy to config.toml (or run `python install.py`) and customize for your PC.
+
+[general]
+pre_roll_sec = 30.0
+post_roll_sec = 2.0
+inbox_subpath = "feedback/inbox"
+fallback_inbox = "~/robloxProjects/feedback/inbox/_unmatched"
+projects_root = "~/robloxProjects"
+delete_raw_replay_after_cut = false
+retention_days = 0
+
+[obs]
+executable = "C:/Program Files/obs-studio/bin/64bit/obs64.exe"
+host = "127.0.0.1"
+# 0 = auto-read from %APPDATA%/obs-studio/plugin_config/obs-websocket/config.json
+port = 0
+password = ""
+auto_launch = true
+auto_start_replay_buffer = true
+save_timeout_sec = 8.0
+
+[audio]
+# Empty = Windows default microphone (or set a substring like "Razer Seiren X" or "Blue Yeti")
+device_name = ""
+sample_rate = 16000
+vad_threshold = 0.55
+min_speech_ms = 350
+min_rms = 0.008
+silence_end_ms = 1500
+max_speech_sec = 45.0
+start_word_enabled = false
+start_words = ["note", "feedback", "bug", "mark"]
+ignore_during_discord_call = false
+
+[whisper]
+model = "small.en"
+# "cuda" auto-falls back to CPU int8 if no NVIDIA GPU is available
+device = "cuda"
+compute_type = "float16"
+language = "en"
+max_no_speech_prob = 0.78
+
+[frames]
+deictic_words = ["this", "here", "look", "that", "there", "these", "those", "right"]
+min_spacing_sec = 0.8
+
+[hotkeys]
+# Disabled by default so hotkeys never clash with Roblox Studio; use the clickable corner pill instead.
+enabled = false
+toggle_armed = "<ctrl>+<alt>+p"
+note_box = ""
+silent_mark = ""
+annotate_last = ""
+
+[ui]
+show_status_dot = true
+show_pill_buttons = true
+dot_corner = "top_right"
+dot_size = 16
+dot_margin = 16
+show_filed_toast = true
+toast_duration_sec = 5.0
+
+[ram_guard]
+enabled = true
+min_free_gb = 4.0
+min_commit_gb = 1.5
+resume_hysteresis_gb = 1.0
+check_interval_sec = 3.0
+
+[roblox]
+# Studio plugin (FeedbackBridge.lua) connects to http://localhost:34880 (never 127.0.0.1)
+telemetry_enabled = true
+telemetry_port = 34880
+telemetry_stale_sec = 10.0
+auto_pause_on_note = true
+
+# Map Roblox place names / window titles -> local project folders.
+[[projects]]
+name = "my-game"
+path = "~/robloxProjects/my-game"
+window_patterns = ["MyPlaceName", "my-game"]
+state_script = ""
