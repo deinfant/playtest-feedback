@@ -469,7 +469,10 @@ def open_timeline_review(
         "drawing": False,
         "cur_stroke": [],
         "stroke_canvas_ids": [],
-        "cur_stroke_ids": [],
+        "cur_line_id": None,
+        "cur_line_pts": [],
+        "draw_target_marker": None,
+        "draw_created_new": False,
         "syncing_ui": False,
         "exporting": False,
     }
@@ -634,25 +637,31 @@ def open_timeline_review(
         return ox, oy, dw, dh
 
     def redraw_strokes() -> None:
-        for ids in state["stroke_canvas_ids"]:
-            for lid in ids:
-                video_canvas.delete(lid)
+        for lid in state["stroke_canvas_ids"]:
+            video_canvas.delete(lid)
         state["stroke_canvas_ids"].clear()
         m = get_selected()
-        if m is None or not m.strokes:
-            return
-        if abs(state["current_t"] - m.focus_time_sec) > 0.35:
-            return
-        ox, oy, dw, dh = state["disp_rect"]
-        for st in m.strokes:
-            ids = []
-            for i in range(1, len(st)):
-                x0, y0 = ox + st[i - 1][0] * dw, oy + st[i - 1][1] * dh
-                x1, y1 = ox + st[i][0] * dw, oy + st[i][1] * dh
-                ids.append(
-                    video_canvas.create_line(x0, y0, x1, y1, fill="#ff3344", width=4, capstyle=tk.ROUND, smooth=True)
+        if m is not None and m.strokes and abs(state["current_t"] - m.focus_time_sec) <= 0.35:
+            ox, oy, dw, dh = state["disp_rect"]
+            for st in m.strokes:
+                if len(st) < 2:
+                    continue
+                flat: list[float] = []
+                for px, py in st:
+                    flat.append(ox + px * dw)
+                    flat.append(oy + py * dh)
+                lid = video_canvas.create_line(
+                    *flat,
+                    fill="#ff3344",
+                    width=4,
+                    capstyle=tk.ROUND,
+                    joinstyle=tk.ROUND,
+                    smooth=True,
                 )
-            state["stroke_canvas_ids"].append(ids)
+                state["stroke_canvas_ids"].append(lid)
+        # Keep any in-progress stroke visible on top even if a frame finishes decoding mid-drag
+        if state["cur_line_id"] is not None:
+            video_canvas.tag_raise(state["cur_line_id"])
 
     def _apply_preview_image(img: Optional[Image.Image], force: bool = False) -> None:
         if img is None:
@@ -963,70 +972,124 @@ def open_timeline_review(
         ny = max(0.0, min(1.0, (y - oy) / float(max(1, dh))))
         return nx, ny
 
-    def ensure_marker_for_draw() -> SessionMarker:
-        m = get_selected()
-        if m is None:
-            add_pin_here()
-            m = get_selected()
-            assert m is not None
-        if abs(state["current_t"] - m.focus_time_sec) > 0.35:
-            m.focus_time_sec = round(state["current_t"], 3)
-            m.strokes.clear()
-        if not m.keep:
-            m.keep = True
-            keep_var.set(True)
-        return m
+    def _select_marker_quiet(idx: int) -> None:
+        """Select a marker in the list/editor WITHOUT re-seeking or stealing focus from drawing."""
+        if not (0 <= idx < len(session.markers)):
+            return
+        state["selected_idx"] = idx
+        marker_lb.selection_clear(0, "end")
+        marker_lb.selection_set(idx)
+        marker_lb.see(idx)
+        sync_editor()
+        redraw_timeline()
+
+    def _find_or_create_marker_for_draw() -> tuple[SessionMarker, bool]:
+        """Return (marker, created_new) for the current frame. NEVER moves an existing pin!"""
+        cur_t = state["current_t"]
+        # 1. Currently selected pin already sits on this frame? Reuse it.
+        sel = get_selected()
+        if sel is not None and abs(cur_t - sel.focus_time_sec) <= 0.35:
+            if not sel.keep:
+                sel.keep = True
+                keep_var.set(True)
+            return sel, False
+
+        # 2. Any other pin already sits on this frame? Select it silently and reuse it.
+        for idx, mk in enumerate(session.markers):
+            if abs(cur_t - mk.focus_time_sec) <= 0.35:
+                if not mk.keep:
+                    mk.keep = True
+                _select_marker_quiet(idx)
+                return mk, False
+
+        # 3. Not on any pin -> create a brand-new pin right here (leave old pins untouched!).
+        new_m = SessionMarker.create(
+            time_sec=cur_t,
+            pre_roll_sec=min(cfg.general.pre_roll_sec, 10.0),
+            post_roll_sec=min(cfg.general.post_roll_sec, 4.0),
+            source="timeline",
+            text="",
+            keep=True,
+        )
+        session.add_marker(new_m)
+        session.clamp_markers_to_duration()
+        new_idx = next((i for i, item in enumerate(session.markers) if item.id == new_m.id), len(session.markers) - 1)
+        refresh_marker_list(keep_selection=False)
+        _select_marker_quiet(new_idx)
+        return new_m, True
 
     def on_draw_down(ev) -> None:
         video_canvas.focus_set()
         stop_playback()
-        ensure_marker_for_draw()
         nx, ny = canvas_to_norm(ev.x, ev.y)
+        ox, oy, dw, dh = state["disp_rect"]
+        px, py = ox + nx * dw, oy + ny * dh
         state["drawing"] = True
         state["cur_stroke"] = [[nx, ny]]
-        state["cur_stroke_ids"] = []
+        state["cur_line_pts"] = [px, py]
+        state["draw_target_marker"] = None
+        state["draw_created_new"] = False
+        if state["cur_line_id"] is not None:
+            video_canvas.delete(state["cur_line_id"])
+            state["cur_line_id"] = None
 
     def on_draw_drag(ev) -> None:
         if not state["drawing"] or not state["cur_stroke"]:
             return
         nx, ny = canvas_to_norm(ev.x, ev.y)
         ox, oy, dw, dh = state["disp_rect"]
-        lx, ly = state["cur_stroke"][-1]
-        lid = video_canvas.create_line(
-            ox + lx * dw,
-            oy + ly * dh,
-            ox + nx * dw,
-            oy + ny * dh,
-            fill="#ff3344",
-            width=4,
-            capstyle=tk.ROUND,
-            smooth=True,
-        )
-        state["cur_stroke_ids"].append(lid)
+        px, py = ox + nx * dw, oy + ny * dh
+        # Skip tiny sub-2px jitter for smooth, lightweight strokes
+        last_px, last_py = state["cur_line_pts"][-2], state["cur_line_pts"][-1]
+        if (px - last_px) ** 2 + (py - last_py) ** 2 < 4.0:
+            return
         state["cur_stroke"].append([nx, ny])
+        state["cur_line_pts"].extend([px, py])
+        if state["cur_line_id"] is None:
+            state["cur_line_id"] = video_canvas.create_line(
+                *state["cur_line_pts"],
+                fill="#ff3344",
+                width=4,
+                capstyle=tk.ROUND,
+                joinstyle=tk.ROUND,
+                smooth=True,
+            )
+        else:
+            video_canvas.coords(state["cur_line_id"], *state["cur_line_pts"])
 
     def on_draw_up(_ev) -> None:
         if not state["drawing"]:
             return
         state["drawing"] = False
-        m = get_selected()
-        if m is not None and len(state["cur_stroke"]) >= 2:
-            m.focus_time_sec = round(state["current_t"], 3)
-            m.strokes.append(state["cur_stroke"])
-            state["stroke_canvas_ids"].append(state["cur_stroke_ids"])
-            session.save()
-            refresh_marker_list(keep_selection=True)
+        stroke = list(state["cur_stroke"])
+        line_id = state["cur_line_id"]
         state["cur_stroke"] = []
-        state["cur_stroke_ids"] = []
+        state["cur_line_pts"] = []
+        state["cur_line_id"] = None
+
+        if len(stroke) < 2:
+            if line_id is not None:
+                video_canvas.delete(line_id)
+            return
+
+        # Only create/attach the marker once a real stroke is drawn (so accidental clicks don't spam pins)
+        target_m, _created = _find_or_create_marker_for_draw()
+        target_m.strokes.append(stroke)
+        if not target_m.keep:
+            target_m.keep = True
+        session.save()
+        if line_id is not None:
+            video_canvas.delete(line_id)
+        redraw_strokes()
+        refresh_marker_list(keep_selection=True)
+        redraw_timeline()
 
     def undo_stroke(_ev=None) -> None:
         m = get_selected()
         if m is None or not m.strokes:
             return
         m.strokes.pop()
-        if state["stroke_canvas_ids"]:
-            for lid in state["stroke_canvas_ids"].pop():
-                video_canvas.delete(lid)
+        redraw_strokes()
         session.save()
         refresh_marker_list(keep_selection=True)
 
