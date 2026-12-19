@@ -109,6 +109,7 @@ class FastFrameReader:
         self._last_pts_sec = -999.0
         self._frame_iter = None
         self.duration_sec = 0.0
+        self.fps = 30.0
         self.video_size = (1280, 720)
 
         self._req_cond = threading.Condition()
@@ -136,6 +137,14 @@ class FastFrameReader:
             self.duration_sec = float(container.duration) / float(av.time_base)
         elif stream.duration is not None:
             self.duration_sec = float(stream.duration) * self._time_base
+        rate = getattr(stream, "average_rate", None) or getattr(stream, "guessed_rate", None)
+        if rate is not None:
+            try:
+                f = float(rate)
+                if 5.0 <= f <= 240.0:
+                    self.fps = f
+            except Exception:
+                pass
         w = int(cctx.width or self.max_w)
         h = int(cctx.height or self.max_h)
         scale = min(1.0, self.max_w / float(w), self.max_h / float(h))
@@ -178,9 +187,14 @@ class FastFrameReader:
         except Exception as exc:
             log.debug("Keyframe index build ended: %s", exc)
 
+    def _bucket(self, time_sec: float) -> int:
+        # Match actual video FPS (at least 30 Hz) so single-frame steps never collide in cache
+        hz = max(30, int(round(self.fps)))
+        return int(round(time_sec * hz))
+
     def get_exact_cached(self, time_sec: float) -> Optional[Image.Image]:
-        """0.1ms lookup of an exact decoded frame (20 Hz bucket resolution)."""
-        bucket = int(round(time_sec * 20))
+        """0.1ms lookup of an exact decoded frame (frame-accurate bucket resolution)."""
+        bucket = self._bucket(time_sec)
         with self._lock:
             cached = self._cache.get(bucket)
             if cached is not None:
@@ -330,7 +344,7 @@ class FastFrameReader:
         if self._container is None or self._stream is None:
             return None
         t = max(0.0, min(self.duration_sec if self.duration_sec > 0 else time_sec, time_sec))
-        bucket = int(round(t * 20))  # 0.05s cache resolution for smooth frame-by-frame drag
+        bucket = self._bucket(t)
 
         with self._lock:
             if use_cache and bucket in self._cache:
@@ -1519,9 +1533,25 @@ def open_timeline_review(
             except Exception:
                 pass
 
+    def step_frame(delta_frames: int) -> None:
+        stop_playback()
+        frame_dur = 1.0 / max(1.0, reader.fps)
+        seek_to(state["current_t"] + (delta_frames * frame_dur), dragging=False)
+
+    def _bind_nav_key(seq: str, fn: Callable[[], None]) -> None:
+        win.bind(seq, lambda e: None if e.widget in (note_box, name_entry) else (fn(), "break")[1])
+
     win.protocol("WM_DELETE_WINDOW", close_window)
     win.bind("<Control-z>", undo_stroke)
     win.bind("<space>", lambda e: None if e.widget in (note_box, name_entry) else toggle_playback())
+    _bind_nav_key("<Left>", lambda: step_frame(-1))
+    _bind_nav_key("<Right>", lambda: step_frame(1))
+    _bind_nav_key("<comma>", lambda: step_frame(-1))
+    _bind_nav_key("<period>", lambda: step_frame(1))
+    _bind_nav_key("<less>", lambda: step_frame(-1))
+    _bind_nav_key("<greater>", lambda: step_frame(1))
+    _bind_nav_key("<Shift-Left>", lambda: step_by(-1.0))
+    _bind_nav_key("<Shift-Right>", lambda: step_by(1.0))
 
     refresh_marker_list()
     win.after(16, poll_async_frames)
