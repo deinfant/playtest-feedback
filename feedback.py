@@ -239,8 +239,9 @@ def main() -> int:
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose debug logging")
     sub = parser.add_subparsers(dest="cmd")
 
-    p_run = sub.add_parser("run", help="Run the tray app + status dot + voice listener")
-    p_run.add_argument("--disarmed", action="store_true", help="Start disarmed (arm later with hotkey/tray)")
+    p_run = sub.add_parser("run", help="Run the tray app + corner pill (starts idle; click Playtest to record)")
+    p_run.add_argument("--armed", action="store_true", help="Auto-start recording immediately on launch")
+    p_run.add_argument("--disarmed", action="store_true", help="Start idle (default, kept for compatibility)")
     p_run.add_argument("--no-obs", action="store_true", help="Run without OBS (audio/transcript/state only)")
 
     sub.add_parser("check", help="Check OBS, FFmpeg, CUDA, VAD, mic, RAM, and project routing")
@@ -275,7 +276,7 @@ def main() -> int:
     if cmd == "annotate":
         return cmd_annotate(args.config, args.item_dir)
 
-    start_armed = not getattr(args, "disarmed", False)
+    start_armed = bool(getattr(args, "armed", False)) and not getattr(args, "disarmed", False)
     no_obs = getattr(args, "no_obs", False)
     run_app(config_path=args.config, start_armed=start_armed, no_obs=no_obs)
     return 0

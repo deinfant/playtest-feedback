@@ -27,6 +27,60 @@ def _fmt_mmss(sec: float) -> str:
     return f"{m:02d}:{s:04.1f}"
 
 
+def _delete_prev_word_entry(event: tk.Event) -> str:
+    w: tk.Entry = event.widget  # type: ignore[assignment]
+    if w.select_present():
+        w.delete("sel.first", "sel.last")
+        return "break"
+    idx = w.index("insert")
+    if idx <= 0:
+        return "break"
+    text = w.get()[:idx]
+    i = len(text)
+    while i > 0 and text[i - 1].isspace():
+        i -= 1
+    if i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+        while i > 0 and (text[i - 1].isalnum() or text[i - 1] == "_"):
+            i -= 1
+    elif i > 0:
+        while i > 0 and not text[i - 1].isspace() and not (text[i - 1].isalnum() or text[i - 1] == "_"):
+            i -= 1
+    w.delete(i, idx)
+    return "break"
+
+
+def _delete_prev_word_text(event: tk.Event, on_after: Optional[Callable[[], None]] = None) -> str:
+    w: tk.Text = event.widget  # type: ignore[assignment]
+    try:
+        sel_first = w.index("sel.first")
+        sel_last = w.index("sel.last")
+        w.delete(sel_first, sel_last)
+    except tk.TclError:
+        cur = w.index("insert")
+        line_start = f"{cur.split('.')[0]}.0"
+        before = w.get(line_start, cur)
+        if not before:
+            # At start of line: delete previous newline if not on line 1
+            if cur != "1.0":
+                w.delete("insert - 1 char", "insert")
+        else:
+            i = len(before)
+            while i > 0 and before[i - 1].isspace():
+                i -= 1
+            if i > 0 and (before[i - 1].isalnum() or before[i - 1] == "_"):
+                while i > 0 and (before[i - 1].isalnum() or before[i - 1] == "_"):
+                    i -= 1
+            elif i > 0:
+                while i > 0 and not before[i - 1].isspace() and not (before[i - 1].isalnum() or before[i - 1] == "_"):
+                    i -= 1
+            delete_count = len(before) - i
+            if delete_count > 0:
+                w.delete(f"insert - {delete_count} chars", "insert")
+    if on_after:
+        on_after()
+    return "break"
+
+
 class FastFrameReader:
     """In-process PyAV video reader with background keyframe filmstrip index + non-blocking exact decoder.
 
@@ -326,6 +380,7 @@ def open_timeline_review(
         highlightthickness=1,
     )
     name_entry.pack(side="left", padx=(6, 4), ipady=2)
+    name_entry.bind("<Control-BackSpace>", _delete_prev_word_entry)
 
     def copy_session_name() -> None:
         val = sanitize_export_name(name_var.get())
@@ -972,6 +1027,7 @@ def open_timeline_review(
         refresh_marker_list(keep_selection=True)
 
     note_box.bind("<KeyRelease>", on_note_key)
+    note_box.bind("<Control-BackSpace>", lambda e: _delete_prev_word_text(e, on_after=on_note_key))
 
     open_folder_var = tk.BooleanVar(value=True)
     tk.Checkbutton(
