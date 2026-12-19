@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import ctypes.wintypes
 import logging
 import queue
 import threading
@@ -25,7 +26,26 @@ SWP_NOMOVE = 0x0002
 SWP_NOSIZE = 0x0001
 SWP_NOACTIVATE = 0x0010
 SWP_SHOWWINDOW = 0x0040
-HWND_TOPMOST = -1
+# Proper pointer-sized HWND(-1) for 64-bit Windows (raw Python -1 gets truncated without argtypes!)
+HWND_TOPMOST = ctypes.wintypes.HWND(-1)
+
+_user32 = ctypes.windll.user32
+_user32.GetParent.argtypes = [ctypes.wintypes.HWND]
+_user32.GetParent.restype = ctypes.wintypes.HWND
+_user32.GetWindowLongW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongW.restype = ctypes.c_long
+_user32.SetWindowLongW.argtypes = [ctypes.wintypes.HWND, ctypes.c_int, ctypes.c_long]
+_user32.SetWindowLongW.restype = ctypes.c_long
+_user32.SetWindowPos.argtypes = [
+    ctypes.wintypes.HWND,
+    ctypes.wintypes.HWND,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_int,
+    ctypes.c_uint,
+]
+_user32.SetWindowPos.restype = ctypes.wintypes.BOOL
 
 STATE_COLORS = {
     "off": "#6e7681",
@@ -37,17 +57,17 @@ STATE_COLORS = {
 }
 
 
-def _style_hud_window(window: tk.Tk | tk.Toplevel) -> None:
-    """Keep HUD pill always-on-top, hidden from Alt+Tab, and non-activating on hover."""
+def _get_toplevel_hwnd(window: tk.Tk | tk.Toplevel) -> int:
+    wid = int(window.winfo_id())
+    parent = _user32.GetParent(wid)
+    return int(parent) if parent else wid
+
+
+def _raise_topmost(window: tk.Tk | tk.Toplevel) -> None:
+    """Re-assert HWND_TOPMOST without stealing focus (safe to call periodically)."""
     try:
-        window.update_idletasks()
-        hwnd = ctypes.windll.user32.GetParent(window.winfo_id())
-        if not hwnd:
-            hwnd = window.winfo_id()
-        style = ctypes.windll.user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-        style |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
-        ctypes.windll.user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
-        ctypes.windll.user32.SetWindowPos(
+        hwnd = _get_toplevel_hwnd(window)
+        _user32.SetWindowPos(
             hwnd,
             HWND_TOPMOST,
             0,
@@ -56,6 +76,19 @@ def _style_hud_window(window: tk.Tk | tk.Toplevel) -> None:
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
         )
+    except Exception as exc:
+        log.debug("Could not raise topmost: %s", exc)
+
+
+def _style_hud_window(window: tk.Tk | tk.Toplevel) -> None:
+    """Keep HUD pill always-on-top, hidden from Alt+Tab, and non-activating on hover."""
+    try:
+        window.update_idletasks()
+        hwnd = _get_toplevel_hwnd(window)
+        style = _user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+        style |= WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TOPMOST
+        _user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style)
+        _raise_topmost(window)
     except Exception as exc:
         log.debug("Could not apply HUD window style: %s", exc)
 
@@ -106,6 +139,9 @@ class StatusOverlay:
 
     def set_studio_connected(self, connected: bool) -> None:
         self._cmd_q.put(("studio", connected))
+
+    def bring_to_top(self) -> None:
+        self._cmd_q.put(("bring_to_top",))
 
     def set_session_status(self, active: bool, timer_text: str = "Ready", pin_count: int = 0) -> None:
         self._cmd_q.put(("session_status", active, timer_text, pin_count))
@@ -281,6 +317,7 @@ class StatusOverlay:
             pill_h = pill_win.winfo_reqheight()
             px, py = corner_xy(pw, pill_h)
             pill_win.geometry(f"{pw}x{pill_h}+{px}+{py}")
+            _raise_topmost(pill_win)
 
         # --- 2. Clickable 5-second Filed Toast (appears below the pill) ---
         if self.cfg.show_filed_toast:
@@ -363,8 +400,10 @@ class StatusOverlay:
             if duration_sec is not None and duration_sec > 0:
                 toast_hide_after_id = root.after(int(duration_sec * 1000), toast_win.withdraw)
 
+        topmost_tick = 0
+
         def poll_commands() -> None:
-            nonlocal flash_restore_after_id
+            nonlocal flash_restore_after_id, topmost_tick
             try:
                 while True:
                     cmd = self._cmd_q.get_nowait()
@@ -372,6 +411,10 @@ class StatusOverlay:
                     if kind == "quit":
                         root.quit()
                         return
+                    elif kind == "bring_to_top":
+                        if pill_win is not None:
+                            pill_win.deiconify()
+                            _style_hud_window(pill_win)
                     elif kind == "state":
                         self._state = cmd[1]
                         apply_dot_color(STATE_COLORS.get(self._state, STATE_COLORS["off"]))
@@ -462,6 +505,16 @@ class StatusOverlay:
             elif self._state == "low_ram":
                 self._pulse_phase = not self._pulse_phase
                 apply_dot_color("#ff6b00" if self._pulse_phase else "#ffd166", "#0a0c0f")
+
+            # Periodically re-assert HWND_TOPMOST (~every 1.6s) without stealing focus so fullscreen/borderless
+            # apps like Roblox Studio or Windows taskbar updates never bury the corner pill
+            topmost_tick += 1
+            if topmost_tick >= 9:
+                topmost_tick = 0
+                if pill_win is not None:
+                    _raise_topmost(pill_win)
+                if toast_win is not None and toast_win.state() == "normal":
+                    _raise_topmost(toast_win)
 
             root.after(180, poll_commands)
 

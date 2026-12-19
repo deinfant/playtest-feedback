@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import os
 import queue
@@ -137,6 +138,9 @@ class FeedbackApp:
         self._status_thread: Optional[threading.Thread] = None
         self._hotkeys: Optional[keyboard.GlobalHotKeys] = None
         self._tray: Optional[pystray.Icon] = None
+        self._tray_lock = threading.Lock()
+        self._last_tray_state: Optional[tuple] = None
+        self._mutex_handle = None
         self._stop_event = threading.Event()
 
         self._session: Optional[PlaytestSession] = None
@@ -162,7 +166,25 @@ class FeedbackApp:
         root.mkdir(parents=True, exist_ok=True)
         return root
 
+    def _acquire_single_instance_mutex(self) -> bool:
+        """Prevent duplicate background instances from creating ghost/unresponsive tray icons."""
+        try:
+            kernel32 = ctypes.windll.kernel32
+            handle = kernel32.CreateMutexW(None, False, "Local\\PlaytestFeedbackRecorderSingleton")
+            ERROR_ALREADY_EXISTS = 183
+            if kernel32.GetLastError() == ERROR_ALREADY_EXISTS:
+                if handle:
+                    kernel32.CloseHandle(handle)
+                return False
+            self._mutex_handle = handle
+            return True
+        except Exception:
+            return True
+
     def start(self) -> None:
+        if not self._acquire_single_instance_mutex():
+            log.warning("Playtest Feedback Recorder is already running; exiting duplicate instance.")
+            return
         log.info("Starting Playtest Feedback Recorder (Session + Timeline Review mode)...")
         self.overlay.start()
         self.overlay.set_state("off")
@@ -249,11 +271,15 @@ class FeedbackApp:
             color = "#6e7681"
 
         if self._tray is not None:
-            try:
-                self._tray.icon = _make_tray_icon_image(color)
-                self._tray.update_menu()
-            except Exception:
-                pass
+            tray_state = (color, self._session is not None, self.cfg.audio.start_word_enabled, self.cfg.audio.ignore_during_discord_call)
+            with self._tray_lock:
+                if tray_state != self._last_tray_state:
+                    self._last_tray_state = tray_state
+                    try:
+                        self._tray.icon = _make_tray_icon_image(color)
+                        self._tray.update_menu()
+                    except Exception:
+                        pass
 
     def toggle_session(self) -> None:
         if self._session is None:
@@ -609,30 +635,34 @@ class FeedbackApp:
             os.startfile(str(self.cfg.config_path))  # type: ignore[attr-defined]
 
     def _run_tray(self) -> None:
+        def _async(fn):
+            return lambda _icon, _item: threading.Thread(target=fn, daemon=True).start()
+
         menu = pystray.Menu(
             pystray.MenuItem(
                 lambda _i: "Stop Playtest & Open Timeline Review" if self._session else "Start Playtest Recording",
-                lambda _icon, _item: self.toggle_session(),
+                _async(self.toggle_session),
                 checked=lambda _item: self._session is not None,
                 default=True,
             ),
-            pystray.MenuItem("Drop Pin Now (Mark)", lambda _icon, _item: self.drop_manual_pin()),
-            pystray.MenuItem("Reopen Last Session Review", lambda _icon, _item: self.open_last_session_review()),
+            pystray.MenuItem("Drop Pin Now (Mark)", _async(self.drop_manual_pin)),
+            pystray.MenuItem("Reopen Last Session Review", _async(self.open_last_session_review)),
+            pystray.MenuItem("Bring Overlay Pill to Top", _async(self.overlay.bring_to_top)),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem(
                 "Require Start Word ('note here' / 'note ...')",
-                lambda _icon, _item: self._toggle_start_word(),
+                _async(self._toggle_start_word),
                 checked=lambda _item: self.cfg.audio.start_word_enabled,
             ),
             pystray.MenuItem(
                 "Mute During Discord Calls",
-                lambda _icon, _item: self._toggle_discord_mute(),
+                _async(self._toggle_discord_mute),
                 checked=lambda _item: self.cfg.audio.ignore_during_discord_call,
             ),
             pystray.Menu.SEPARATOR,
-            pystray.MenuItem("Open Current Inbox", lambda _icon, _item: self._open_current_inbox()),
-            pystray.MenuItem("Edit config.toml", lambda _icon, _item: self._open_config()),
-            pystray.MenuItem("Quit", lambda _icon, _item: self.shutdown()),
+            pystray.MenuItem("Open Exports Folder", _async(self._open_current_inbox)),
+            pystray.MenuItem("Edit config.toml", _async(self._open_config)),
+            pystray.MenuItem("Quit", _async(self.shutdown)),
         )
 
         self._tray = pystray.Icon(
@@ -667,6 +697,12 @@ class FeedbackApp:
                 self._tray.stop()
             except Exception:
                 pass
+        if self._mutex_handle is not None:
+            try:
+                ctypes.windll.kernel32.CloseHandle(self._mutex_handle)
+            except Exception:
+                pass
+            self._mutex_handle = None
         log.info("Shutdown complete.")
 
 
