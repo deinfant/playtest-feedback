@@ -45,7 +45,7 @@ start_words = ["note", "notes", "mark", "bug", "pin"]
 ignore_during_discord_call = false
 
 [whisper]
-model = "small.en"
+model = "medium.en"
 # "cuda" auto-falls back to CPU int8 if no NVIDIA GPU is available
 device = "cuda"
 compute_type = "float16"

@@ -379,7 +379,12 @@ class FeedbackApp:
             name = dirs[0].name if dirs else sess.export_name
             self.overlay.flash_filed(f"Exported '{name}' (name copied!)", show_circle_btn=False)
 
-        self.overlay.open_timeline_review_window(self.cfg, sess, on_exported=on_exported)
+        self.overlay.open_timeline_review_window(
+            self.cfg,
+            sess,
+            on_exported=on_exported,
+            transcriber=self.transcriber,
+        )
 
     def open_last_session_review(self) -> None:
         sess = self._last_session

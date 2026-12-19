@@ -73,7 +73,7 @@ class AudioConfig:
 
 @dataclass
 class WhisperConfig:
-    model: str = "small.en"
+    model: str = "medium.en"
     device: str = "cuda"
     compute_type: str = "float16"
     language: str = "en"

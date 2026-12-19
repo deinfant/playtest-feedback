@@ -12,11 +12,14 @@ from pathlib import Path
 from typing import Callable, Optional
 
 import av
+import numpy as np
+import sounddevice as sd
 from PIL import Image, ImageTk
 
 from .config import AppConfig
 from .session_exporter import compute_merged_poi_segments, default_exports_dir, export_session
 from .session_model import PlaytestSession, SessionMarker, generate_session_slug, sanitize_export_name
+from .voice_trigger import LocalTranscriber, resolve_input_device
 
 log = logging.getLogger(__name__)
 
@@ -394,6 +397,7 @@ def open_timeline_review(
     session: PlaytestSession,
     on_exported: Optional[Callable[[list[Path], Optional[Path]], None]] = None,
     on_closed: Optional[Callable[[], None]] = None,
+    transcriber: Optional[LocalTranscriber] = None,
 ) -> tk.Toplevel | tk.Tk:
     """Open the resizable, zero-deadspace Timeline Review window."""
     standalone = parent is None
@@ -1044,7 +1048,35 @@ def open_timeline_review(
     )
     state_info_lbl.pack(anchor="w", pady=(0, 4))
 
-    tk.Label(editor_panel, text="Feedback Note", fg="#cbd5e1", bg="#161a22", font=("Segoe UI", 9, "bold")).pack(anchor="w")
+    note_hdr = tk.Frame(editor_panel, bg="#161a22")
+    note_hdr.pack(fill="x")
+    tk.Label(note_hdr, text="Feedback Note", fg="#cbd5e1", bg="#161a22", font=("Segoe UI", 9, "bold")).pack(side="left")
+
+    dictate_state: dict = {
+        "recording": False,
+        "busy": False,
+        "stream": None,
+        "chunks": [],
+        "transcriber": transcriber,
+        "target_marker_id": None,
+    }
+
+    dictate_btn = tk.Button(
+        note_hdr,
+        text="🎤 Dictate",
+        bg="#222834",
+        fg="#e2e8f0",
+        activebackground="#323b4d",
+        activeforeground="#ffffff",
+        relief="flat",
+        bd=0,
+        font=("Segoe UI", 8, "bold"),
+        padx=8,
+        pady=2,
+        cursor="hand2",
+    )
+    dictate_btn.pack(side="right")
+
     note_box = tk.Text(
         editor_panel,
         height=4,
@@ -1148,6 +1180,130 @@ def open_timeline_review(
 
     note_box.bind("<KeyRelease>", on_note_key)
     note_box.bind("<Control-BackSpace>", lambda e: _delete_prev_word_text(e, on_after=on_note_key))
+
+    def _stop_dictate_stream() -> list[np.ndarray]:
+        stream = dictate_state["stream"]
+        dictate_state["stream"] = None
+        if stream is not None:
+            try:
+                stream.stop()
+                stream.close()
+            except Exception:
+                pass
+        chunks = list(dictate_state["chunks"])
+        dictate_state["chunks"].clear()
+        dictate_state["recording"] = False
+        return chunks
+
+    def toggle_dictate() -> None:
+        if dictate_state["busy"]:
+            return
+        if not dictate_state["recording"]:
+            # Ensure a marker exists at the current playhead so dictated text has a home
+            m = get_selected()
+            if m is None:
+                add_pin_here()
+                m = get_selected()
+            if m is None:
+                return
+            stop_playback()
+            dictate_state["target_marker_id"] = m.id
+            dictate_state["chunks"].clear()
+            try:
+                dev_idx, dev_name = resolve_input_device(cfg.audio.device_name)
+
+                def _cb(indata, _frames, _time_info, _status) -> None:
+                    if dictate_state["recording"]:
+                        dictate_state["chunks"].append(indata[:, 0].copy())
+
+                stream = sd.InputStream(
+                    device=dev_idx,
+                    samplerate=cfg.audio.sample_rate,
+                    channels=1,
+                    dtype="float32",
+                    blocksize=1024,
+                    callback=_cb,
+                )
+                dictate_state["recording"] = True
+                dictate_state["stream"] = stream
+                stream.start()
+                dictate_btn.config(text="■ Stop Mic", bg="#b91c1c", activebackground="#dc2626", fg="#ffffff")
+                status_lbl.config(text=f"Listening on {dev_name}… click 'Stop Mic' to transcribe")
+            except Exception as exc:
+                dictate_state["recording"] = False
+                status_lbl.config(text=f"Mic error: {exc}")
+            return
+
+        # Stop recording and transcribe asynchronously on GPU
+        chunks = _stop_dictate_stream()
+        target_id = dictate_state["target_marker_id"]
+        if not chunks:
+            dictate_btn.config(text="🎤 Dictate", bg="#222834", activebackground="#323b4d", fg="#e2e8f0")
+            status_lbl.config(text="No audio captured.")
+            return
+
+        audio_f32 = np.concatenate(chunks, axis=0)
+        if len(audio_f32) < int(cfg.audio.sample_rate * 0.25):
+            dictate_btn.config(text="🎤 Dictate", bg="#222834", activebackground="#323b4d", fg="#e2e8f0")
+            status_lbl.config(text="Too short — click Dictate and speak a note.")
+            return
+
+        dictate_state["busy"] = True
+        dictate_btn.config(text="… Transcribing", state="disabled", bg="#92400e", fg="#fef3c7")
+        status_lbl.config(text=f"Transcribing with {cfg.whisper.model}…")
+
+        def _worker() -> None:
+            try:
+                tr = dictate_state["transcriber"]
+                if tr is None:
+                    tr = LocalTranscriber(cfg.whisper)
+                    dictate_state["transcriber"] = tr
+                res = tr.transcribe(audio_f32, sample_rate=cfg.audio.sample_rate, start_word_enabled=False)
+                text_out = (res.text or "").strip() if res.is_valid else ""
+                err_msg = "" if text_out else f"Ignored ({res.discard_reason or 'no speech detected'})"
+            except Exception as exc:
+                log.exception("Dictation transcription failed: %s", exc)
+                text_out = ""
+                err_msg = f"Transcription error: {exc}"
+
+            def _apply() -> None:
+                dictate_state["busy"] = False
+                if closed_flag["closed"]:
+                    return
+                dictate_btn.config(text="🎤 Dictate", state="normal", bg="#222834", activebackground="#323b4d", fg="#e2e8f0")
+                if not text_out:
+                    status_lbl.config(text=err_msg)
+                    return
+
+                target_m = next((mk for mk in session.markers if mk.id == target_id), None) or get_selected()
+                if target_m is None:
+                    return
+                existing = target_m.text.strip()
+                new_text = f"{existing} {text_out}".strip() if existing else text_out
+                target_m.text = new_text
+                if not target_m.keep:
+                    target_m.keep = True
+                session.save()
+                # Sync UI if the target marker is still selected
+                cur_m = get_selected()
+                if cur_m is not None and cur_m.id == target_m.id:
+                    state["syncing_ui"] = True
+                    try:
+                        note_box.delete("1.0", "end")
+                        note_box.insert("1.0", new_text)
+                        note_box.see("end")
+                        keep_var.set(True)
+                    finally:
+                        state["syncing_ui"] = False
+                refresh_marker_list(keep_selection=True)
+                redraw_timeline()
+                status_lbl.config(text=f"Dictated ({cfg.whisper.model}): \"{text_out[:52]}{'…' if len(text_out) > 52 else ''}\"")
+
+            win.after(0, _apply)
+
+        threading.Thread(target=_worker, name="note-dictate", daemon=True).start()
+
+    dictate_btn.config(command=toggle_dictate)
 
     open_folder_var = tk.BooleanVar(value=True)
     tk.Checkbutton(
@@ -1334,6 +1490,7 @@ def open_timeline_review(
         if closed_flag["closed"]:
             return
         closed_flag["closed"] = True
+        _stop_dictate_stream()
         stop_playback()
         session.export_name = sanitize_export_name(name_var.get())
         session.save()

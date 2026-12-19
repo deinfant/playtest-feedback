@@ -116,8 +116,9 @@ class StatusOverlay:
         session: PlaytestSession,
         on_exported: Optional[Callable[[list[Path], Optional[Path]], None]] = None,
         on_closed: Optional[Callable[[], None]] = None,
+        transcriber=None,
     ) -> None:
-        self._cmd_q.put(("timeline_review", app_cfg, session, on_exported, on_closed))
+        self._cmd_q.put(("timeline_review", app_cfg, session, on_exported, on_closed, transcriber))
 
     def flash_filed(self, toast_text: str = "", show_circle_btn: bool = True) -> None:
         self._cmd_q.put(("flash", toast_text, show_circle_btn))
@@ -419,6 +420,7 @@ class StatusOverlay:
                             session=cmd[2],
                             on_exported=cmd[3],
                             on_closed=cmd[4],
+                            transcriber=cmd[5],
                         )
                     elif kind == "flash":
                         apply_dot_color(STATE_COLORS["filed"], "#ffffff")
