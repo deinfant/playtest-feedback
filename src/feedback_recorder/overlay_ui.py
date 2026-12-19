@@ -1,4 +1,4 @@
-"""Clickable corner HUD pill, 5s clickable filed toast, and unified Circle + Type modal."""
+"""Clickable corner HUD pill and live caption / toast strip."""
 
 from __future__ import annotations
 
@@ -7,11 +7,8 @@ import logging
 import queue
 import threading
 import tkinter as tk
-from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
-
-from PIL import Image, ImageDraw, ImageTk
 
 from .config import AppConfig, UiConfig
 from .session_model import PlaytestSession
@@ -40,14 +37,6 @@ STATE_COLORS = {
 }
 
 
-@dataclass
-class NoteModalResult:
-    saved: bool
-    text: str = ""
-    tone_override: str = "auto"  # "auto" | "problem" | "praise" | "idea"
-    annotated_path: Optional[Path] = None
-
-
 def _style_hud_window(window: tk.Tk | tk.Toplevel) -> None:
     """Keep HUD pill always-on-top, hidden from Alt+Tab, and non-activating on hover."""
     try:
@@ -72,7 +61,7 @@ def _style_hud_window(window: tk.Tk | tk.Toplevel) -> None:
 
 
 class StatusOverlay:
-    """Dedicated Tkinter UI thread hosting the corner pill, 5s toast, and unified Circle+Type modal."""
+    """Dedicated Tkinter UI thread hosting the corner pill and live caption/toast strip."""
 
     def __init__(
         self,
@@ -142,32 +131,6 @@ class StatusOverlay:
         style: "listening" (stays until changed), "transcribing", "heard", "ignored", or "clear".
         """
         self._cmd_q.put(("live_caption", text, style, duration_sec))
-
-    def open_note_modal(
-        self,
-        image_path: Path,
-        out_annotated_path: Path,
-        initial_text: str = "",
-        studio_paused: bool = False,
-        title: str = "Feedback Note & Circle",
-        on_done: Optional[Callable[[NoteModalResult], None]] = None,
-    ) -> None:
-        self._cmd_q.put(("note_modal", image_path, out_annotated_path, initial_text, studio_paused, title, on_done))
-
-    # Backwards-compatible alias for CLI `feedback.py annotate`
-    def open_annotator(self, image_path: Path, out_path: Path, on_saved: Optional[Callable[[Path], None]] = None) -> None:
-        def _wrap(res: NoteModalResult) -> None:
-            if res.saved and res.annotated_path and on_saved:
-                on_saved(res.annotated_path)
-
-        self.open_note_modal(
-            image_path=image_path,
-            out_annotated_path=out_path,
-            initial_text="",
-            studio_paused=False,
-            title="Circle Feedback Frame",
-            on_done=_wrap,
-        )
 
     def _fire_async(self, fn: Optional[Callable[[], None]]) -> None:
         if fn is None:
@@ -399,280 +362,6 @@ class StatusOverlay:
             if duration_sec is not None and duration_sec > 0:
                 toast_hide_after_id = root.after(int(duration_sec * 1000), toast_win.withdraw)
 
-        # --- 3. Unified Circle + Type Modal (auto-pauses Studio while open) ---
-        def open_unified_modal(
-            image_path: Path,
-            out_annotated_path: Path,
-            initial_text: str,
-            studio_paused: bool,
-            title: str,
-            on_done: Optional[Callable[[NoteModalResult], None]],
-        ) -> None:
-            has_image = image_path.exists()
-            orig: Optional[Image.Image] = None
-            scale = 1.0
-            dw, dh = 760, 420
-            if has_image:
-                orig = Image.open(image_path).convert("RGBA")
-                ow, oh = orig.size
-                max_w = int(screen_w * 0.78)
-                max_h = int(screen_h * 0.64)
-                scale = min(1.0, max_w / float(ow), max_h / float(oh))
-                dw, dh = max(320, int(ow * scale)), max(180, int(oh * scale))
-                disp = orig.resize((dw, dh), Image.Resampling.LANCZOS)
-            else:
-                disp = None
-
-            win = tk.Toplevel(root)
-            win.title(title)
-            win.attributes("-topmost", True)
-            win.configure(bg="#12151b")
-
-            panel_h = 152
-            total_w = max(dw + 16, 620)
-            total_h = (dh if has_image else 60) + panel_h
-            px = max(10, (screen_w - total_w) // 2)
-            py = max(20, (screen_h - total_h) // 2)
-            win.geometry(f"{total_w}x{total_h}+{px}+{py}")
-
-            # Top header bar
-            hdr = tk.Frame(win, bg="#191d26", padx=12, pady=7)
-            hdr.pack(fill="x")
-            pause_tag = "  •  Studio PAUSED" if studio_paused else ""
-            tk.Label(
-                hdr,
-                text=f"{title}{pause_tag}",
-                fg="#eef2f6",
-                bg="#191d26",
-                font=("Segoe UI", 10, "bold"),
-            ).pack(side="left")
-            tk.Label(
-                hdr,
-                text="Drag on image to circle  •  Right-click: Undo  •  Esc: Cancel",
-                fg="#98a2b3",
-                bg="#191d26",
-                font=("Segoe UI", 8),
-            ).pack(side="right")
-
-            strokes: list[list[tuple[int, int]]] = []
-            current_stroke: list[tuple[int, int]] = []
-            canvas_stroke_ids: list[list[int]] = []
-            current_ids: list[int] = []
-
-            canvas: Optional[tk.Canvas] = None
-            if has_image and disp is not None:
-                canvas = tk.Canvas(
-                    win,
-                    width=dw,
-                    height=dh,
-                    bg="#000000",
-                    highlightthickness=1,
-                    highlightbackground="#2b3240",
-                    cursor="crosshair",
-                )
-                canvas.pack(pady=(6, 4))
-                photo = ImageTk.PhotoImage(disp)
-                canvas.create_image(0, 0, anchor="nw", image=photo)
-                canvas._photo_ref = photo  # prevent GC
-
-                def on_down(ev):
-                    nonlocal current_stroke, current_ids
-                    current_stroke = [(ev.x, ev.y)]
-                    current_ids = []
-
-                def on_drag(ev):
-                    if not current_stroke or canvas is None:
-                        return
-                    lx, ly = current_stroke[-1]
-                    lid = canvas.create_line(
-                        lx,
-                        ly,
-                        ev.x,
-                        ev.y,
-                        fill="#ff3344",
-                        width=4,
-                        capstyle=tk.ROUND,
-                        smooth=True,
-                    )
-                    current_ids.append(lid)
-                    current_stroke.append((ev.x, ev.y))
-
-                def on_up(_ev):
-                    nonlocal current_stroke, current_ids
-                    if len(current_stroke) >= 2:
-                        strokes.append(current_stroke)
-                        canvas_stroke_ids.append(current_ids)
-                    current_stroke = []
-                    current_ids = []
-
-                canvas.bind("<ButtonPress-1>", on_down)
-                canvas.bind("<B1-Motion>", on_drag)
-                canvas.bind("<ButtonRelease-1>", on_up)
-
-            def undo(_ev=None):
-                if canvas and strokes and canvas_stroke_ids:
-                    strokes.pop()
-                    ids = canvas_stroke_ids.pop()
-                    for lid in ids:
-                        canvas.delete(lid)
-
-            def clear_draw(_ev=None):
-                while strokes:
-                    undo()
-
-            if canvas is not None:
-                canvas.bind("<Button-3>", undo)
-
-            # Bottom note + tone + buttons panel
-            bottom = tk.Frame(win, bg="#12151b", padx=12, pady=6)
-            bottom.pack(fill="x")
-
-            text_box = tk.Text(
-                bottom,
-                height=2,
-                bg="#1d222c",
-                fg="#f4f7fb",
-                insertbackground="#ffffff",
-                font=("Segoe UI", 10),
-                relief="flat",
-                padx=8,
-                pady=6,
-                wrap="word",
-            )
-            text_box.pack(fill="x", pady=(0, 8))
-            if initial_text:
-                text_box.insert("1.0", initial_text)
-
-            controls = tk.Frame(bottom, bg="#12151b")
-            controls.pack(fill="x")
-
-            tone_var = tk.StringVar(value="auto")
-            tk.Label(controls, text="Tone:", fg="#98a2b3", bg="#12151b", font=("Segoe UI", 9)).pack(side="left", padx=(0, 4))
-            for val, lbl in [("auto", "Auto"), ("problem", "Problem"), ("praise", "Praise"), ("idea", "Idea")]:
-                tk.Radiobutton(
-                    controls,
-                    text=lbl,
-                    variable=tone_var,
-                    value=val,
-                    indicatoron=False,
-                    bg="#222834",
-                    fg="#dbe3ee",
-                    selectcolor="#3a465c",
-                    activebackground="#2f3849",
-                    activeforeground="#ffffff",
-                    relief="flat",
-                    bd=0,
-                    padx=8,
-                    pady=3,
-                    font=("Segoe UI", 8, "bold"),
-                    cursor="hand2",
-                ).pack(side="left", padx=2)
-
-            finished = {"done": False}
-
-            def finish(res: NoteModalResult) -> None:
-                if finished["done"]:
-                    return
-                finished["done"] = True
-                try:
-                    win.destroy()
-                except Exception:
-                    pass
-                if on_done:
-                    threading.Thread(target=on_done, args=(res,), daemon=True).start()
-
-            def do_save(_ev=None):
-                note_txt = text_box.get("1.0", "end").strip()
-                saved_ann: Optional[Path] = None
-                if strokes and orig is not None:
-                    annotated = orig.copy()
-                    draw = ImageDraw.Draw(annotated)
-                    inv = 1.0 / scale
-                    line_w = max(4, int(round(5 * inv)))
-                    for st in strokes:
-                        pts = [(x * inv, y * inv) for x, y in st]
-                        draw.line(pts, fill=(255, 45, 65, 255), width=line_w, joint="curve")
-                    out_annotated_path.parent.mkdir(parents=True, exist_ok=True)
-                    annotated.convert("RGB").save(out_annotated_path, quality=92)
-                    saved_ann = out_annotated_path
-                finish(
-                    NoteModalResult(
-                        saved=True,
-                        text=note_txt,
-                        tone_override=tone_var.get(),
-                        annotated_path=saved_ann,
-                    )
-                )
-                return "break"
-
-            def do_cancel(_ev=None):
-                finish(NoteModalResult(saved=False))
-                return "break"
-
-            save_label = "Save & Resume (Enter)" if studio_paused else "Save (Enter)"
-            tk.Button(
-                controls,
-                text=save_label,
-                command=do_save,
-                bg="#2ecc71",
-                fg="#0b0e11",
-                activebackground="#45de84",
-                font=("Segoe UI", 9, "bold"),
-                relief="flat",
-                padx=12,
-                pady=4,
-                cursor="hand2",
-            ).pack(side="right", padx=(6, 0))
-
-            tk.Button(
-                controls,
-                text="Cancel",
-                command=do_cancel,
-                bg="#2b3240",
-                fg="#e4eaf2",
-                font=("Segoe UI", 9),
-                relief="flat",
-                padx=10,
-                pady=4,
-                cursor="hand2",
-            ).pack(side="right", padx=(4, 0))
-
-            if has_image:
-                tk.Button(
-                    controls,
-                    text="Clear Circle",
-                    command=clear_draw,
-                    bg="#222834",
-                    fg="#c8d1dc",
-                    font=("Segoe UI", 8),
-                    relief="flat",
-                    padx=8,
-                    pady=4,
-                    cursor="hand2",
-                ).pack(side="right", padx=(4, 0))
-                tk.Button(
-                    controls,
-                    text="Undo",
-                    command=undo,
-                    bg="#222834",
-                    fg="#c8d1dc",
-                    font=("Segoe UI", 8),
-                    relief="flat",
-                    padx=8,
-                    pady=4,
-                    cursor="hand2",
-                ).pack(side="right", padx=(4, 0))
-
-            # Enter saves; Shift+Enter inserts newline
-            text_box.bind("<Return>", do_save)
-            text_box.bind("<Shift-Return>", lambda _e: None)
-            win.bind("<Escape>", do_cancel)
-            win.bind("<Control-z>", undo)
-            win.protocol("WM_DELETE_WINDOW", do_cancel)
-
-            win.focus_force()
-            text_box.focus_set()
-
         def poll_commands() -> None:
             nonlocal flash_restore_after_id
             try:
@@ -759,8 +448,6 @@ class StatusOverlay:
                             show_toast_now(txt, dur or 2.5, False, border_color="#475569", text_color="#94a3b8")
                         else:
                             show_toast_now(txt, dur or 4.5, False, border_color="#00e5ff", text_color="#e0faff")
-                    elif kind == "note_modal":
-                        open_unified_modal(cmd[1], cmd[2], cmd[3], bool(cmd[4]), cmd[5], cmd[6])
             except queue.Empty:
                 pass
 

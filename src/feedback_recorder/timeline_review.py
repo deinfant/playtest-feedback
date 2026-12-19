@@ -6,6 +6,7 @@ import collections
 import logging
 import os
 import threading
+import time
 import tkinter as tk
 from pathlib import Path
 from typing import Callable, Optional
@@ -109,7 +110,10 @@ class FastFrameReader:
 
         self._req_cond = threading.Condition()
         self._pending_t: Optional[float] = None
-        self._latest_ready: Optional[tuple[float, Image.Image]] = None
+        self._latest_ready: Optional[tuple[float, Image.Image, bool]] = None  # (t, img, is_playback)
+        self._play_active = False
+        self._play_start_sec = 0.0
+        self._play_gen = 0
         self._worker_thread: Optional[threading.Thread] = None
         self._kf_thread: Optional[threading.Thread] = None
 
@@ -194,28 +198,117 @@ class FastFrameReader:
             self._pending_t = time_sec
             self._req_cond.notify()
 
-    def pop_ready_frame(self) -> Optional[tuple[float, Image.Image]]:
-        """Non-blocking poll from Tk UI loop to grab the latest decoded exact frame."""
+    def start_playback(self, start_sec: float) -> None:
+        """Start real-time sequential PyAV playback from `start_sec` (no keyframe flashing!)."""
+        with self._req_cond:
+            self._play_gen += 1
+            self._play_active = True
+            self._play_start_sec = max(0.0, start_sec)
+            self._pending_t = None
+            self._latest_ready = None
+            self._req_cond.notify()
+
+    def stop_playback(self) -> None:
+        with self._req_cond:
+            self._play_gen += 1
+            self._play_active = False
+            self._req_cond.notify()
+
+    def pop_ready_frame(self) -> Optional[tuple[float, Image.Image, bool]]:
+        """Non-blocking poll from Tk UI loop to grab the latest decoded frame."""
         with self._req_cond:
             res = self._latest_ready
             self._latest_ready = None
             return res
 
+    def _run_playback_loop(self, start_sec: float, my_gen: int) -> None:
+        """Seek once, then decode sequentially synced to wall-clock time (~30 fps)."""
+        if self._container is None or self._stream is None:
+            return
+        target_frame_interval = 1.0 / 30.0
+        with self._lock:
+            try:
+                target_pts = int(max(0.0, start_sec) / self._time_base)
+                self._container.seek(max(0, target_pts), backward=True, any_frame=False, stream=self._stream)
+                frame_iter = self._container.decode(self._stream)
+                self._frame_iter = frame_iter
+            except Exception as exc:
+                log.debug("Playback seek failed: %s", exc)
+                self._frame_iter = None
+                return
+
+            wall_origin: Optional[float] = None
+            media_origin: Optional[float] = None
+            last_push_wall = 0.0
+
+            for frame in frame_iter:
+                if self._stop_bg.is_set():
+                    break
+                with self._req_cond:
+                    if not self._play_active or self._play_gen != my_gen:
+                        break
+                f_sec = float(frame.pts) * self._time_base if frame.pts is not None else start_sec
+                if f_sec < start_sec - 0.05:
+                    continue
+                self._last_pts_sec = f_sec
+
+                now = time.perf_counter()
+                if wall_origin is None or media_origin is None:
+                    wall_origin = now
+                    media_origin = f_sec
+
+                # Pace to real time; drop visual conversion if running slightly behind
+                target_wall = wall_origin + (f_sec - media_origin)
+                sleep_s = target_wall - now
+                if sleep_s > 0.004:
+                    time.sleep(min(sleep_s, 0.1))
+                    now = time.perf_counter()
+                elif sleep_s < -0.15:
+                    # Decode fell behind: skip converting this frame to catch back up cleanly
+                    continue
+
+                if (now - last_push_wall) < (target_frame_interval * 0.8):
+                    continue
+                last_push_wall = now
+
+                img = self._to_preview(frame)
+                with self._req_cond:
+                    if self._play_active and self._play_gen == my_gen:
+                        self._latest_ready = (f_sec, img, True)
+
+        # Playback reached EOF naturally
+        with self._req_cond:
+            if self._play_gen == my_gen:
+                self._play_active = False
+
     def _decode_worker_loop(self) -> None:
         while not self._stop_bg.is_set():
             with self._req_cond:
-                while self._pending_t is None and not self._stop_bg.is_set():
+                while self._pending_t is None and not self._play_active and not self._stop_bg.is_set():
                     self._req_cond.wait(timeout=0.2)
                 if self._stop_bg.is_set():
                     break
-                t = self._pending_t
-                self._pending_t = None
+                if self._play_active:
+                    start_s = self._play_start_sec
+                    my_gen = self._play_gen
+                    is_play = True
+                    t = None
+                else:
+                    t = self._pending_t
+                    self._pending_t = None
+                    is_play = False
+                    start_s = 0.0
+                    my_gen = 0
+            if is_play:
+                self._run_playback_loop(start_s, my_gen)
+                continue
             if t is None:
                 continue
             img = self.get_frame(t, use_cache=True)
             if img is not None and not self._stop_bg.is_set():
                 with self._req_cond:
-                    self._latest_ready = (t, img)
+                    if not self._play_active:
+                        self._latest_ready = (t, img, False)
 
     def _to_preview(self, frame: av.VideoFrame) -> Image.Image:
         img = frame.to_image()
@@ -271,6 +364,8 @@ class FastFrameReader:
     def close(self) -> None:
         self._stop_bg.set()
         with self._req_cond:
+            self._play_active = False
+            self._play_gen += 1
             self._pending_t = None
             self._req_cond.notify_all()
         if self._worker_thread is not None:
@@ -340,6 +435,7 @@ def open_timeline_review(
         "selected_idx": 0 if session.markers else -1,
         "playing": False,
         "play_after_id": None,
+        "drag_refine_after_id": None,
         "photo_ref": None,
         "raw_img": None,
         "last_render_key": None,
@@ -642,7 +738,16 @@ def open_timeline_review(
             else:
                 caption_bar.config(text="💬 (silent moment — scrub over any cyan bar to read matching speech)", fg="#64748b", bg="#161b24")
 
+    def _cancel_drag_refine() -> None:
+        if state["drag_refine_after_id"] is not None:
+            try:
+                win.after_cancel(state["drag_refine_after_id"])
+            except Exception:
+                pass
+            state["drag_refine_after_id"] = None
+
     def render_frame_now(t: float) -> None:
+        _cancel_drag_refine()
         t = max(0.0, min(total_dur, t))
         state["current_t"] = t
         time_lbl.config(text=f"{_fmt_mmss(t)} / {_fmt_mmss(total_dur)}")
@@ -655,28 +760,46 @@ def open_timeline_review(
         reader.request_async(t)
 
     def seek_to(t: float, dragging: bool = False) -> None:
+        _cancel_drag_refine()
         t = max(0.0, min(total_dur, t))
         state["current_t"] = t
         time_lbl.config(text=f"{_fmt_mmss(t)} / {_fmt_mmss(total_dur)}")
         update_live_caption_for_time(t)
         redraw_timeline()
+        # Show monotonic pre-decoded keyframe filmstrip immediately (< 1ms, zero ping-pong!)
         instant = reader.get_instant_preview(t)
         if instant is not None:
             _apply_preview_image(instant)
         redraw_strokes()
-        reader.request_async(t)
+        if dragging:
+            # Wait for mouse pause or release before decoding exact inter-frame (kills jitter!)
+            state["drag_refine_after_id"] = win.after(140, lambda: reader.request_async(state["current_t"]))
+        else:
+            reader.request_async(t)
 
     def poll_async_frames() -> None:
         if closed_flag["closed"]:
             return
         ready = reader.pop_ready_frame()
         if ready is not None:
-            decoded_t, img = ready
-            if abs(decoded_t - state["current_t"]) <= 0.65:
+            decoded_t, img, is_play = ready
+            if is_play and state["playing"]:
+                state["current_t"] = max(0.0, min(total_dur, decoded_t))
+                time_lbl.config(text=f"{_fmt_mmss(state['current_t'])} / {_fmt_mmss(total_dur)}")
+                update_live_caption_for_time(state["current_t"])
                 _apply_preview_image(img)
+                redraw_timeline()
+            elif not is_play and not state["playing"] and abs(decoded_t - state["current_t"]) <= 0.65:
+                _apply_preview_image(img)
+        elif state["playing"] and not reader._play_active:
+            # Sequential playback finished at end of video
+            stop_playback()
         win.after(16, poll_async_frames)
 
     def stop_playback() -> None:
+        _cancel_drag_refine()
+        if state["playing"] or reader._play_active:
+            reader.stop_playback()
         state["playing"] = False
         play_btn.config(text="▶ Play")
         if state["play_after_id"] is not None:
@@ -690,27 +813,21 @@ def open_timeline_review(
         if state["playing"]:
             stop_playback()
             return
+        _cancel_drag_refine()
+        start_t = state["current_t"]
+        if start_t >= total_dur - 0.15:
+            start_t = 0.0
+            state["current_t"] = 0.0
         state["playing"] = True
         play_btn.config(text="❚❚ Pause")
-
-        def step():
-            if not state["playing"]:
-                return
-            nxt = state["current_t"] + 0.1
-            sel = get_selected()
-            if nxt >= total_dur or (sel is not None and nxt > sel.clip_end_sec + 0.5):
-                stop_playback()
-                return
-            render_frame_now(nxt)
-            state["play_after_id"] = win.after(95, step)
-
-        step()
+        reader.start_playback(start_t)
 
     def step_by(delta: float) -> None:
         stop_playback()
         seek_to(state["current_t"] + delta)
 
     def on_tl_interact(ev, dragging: bool = False) -> None:
+        video_canvas.focus_set()
         stop_playback()
         w = max(100, tl_canvas.winfo_width())
         pad = 12
@@ -735,7 +852,9 @@ def open_timeline_review(
         seek_to(t, dragging=dragging)
 
     def on_tl_release(_ev) -> None:
-        reader.request_async(state["current_t"])
+        _cancel_drag_refine()
+        if not state["playing"]:
+            reader.request_async(state["current_t"])
 
     tl_canvas.bind("<Button-1>", lambda e: on_tl_interact(e, dragging=False))
     tl_canvas.bind("<B1-Motion>", lambda e: on_tl_interact(e, dragging=True))
@@ -827,6 +946,7 @@ def open_timeline_review(
         return m
 
     def on_draw_down(ev) -> None:
+        video_canvas.focus_set()
         stop_playback()
         ensure_marker_for_draw()
         nx, ny = canvas_to_norm(ev.x, ev.y)
@@ -1143,6 +1263,7 @@ def open_timeline_review(
         sel = marker_lb.curselection()
         if sel:
             select_marker(int(sel[0]))
+            video_canvas.focus_set()
 
     marker_lb.bind("<<ListboxSelect>>", on_lb_select)
 
@@ -1240,6 +1361,7 @@ def open_timeline_review(
         render_frame_now(0.0)
 
     win.focus_force()
+    video_canvas.focus_set()
     if standalone:
         win.mainloop()
     return win

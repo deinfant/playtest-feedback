@@ -12,6 +12,7 @@ roblox/WanderjahreFeedbackReporter.luau
 inbox/
 sessions/
 exports/
+digest.md
 *.log
 *.mp4
 *.mkv
