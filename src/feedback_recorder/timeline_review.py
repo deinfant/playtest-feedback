@@ -1460,33 +1460,40 @@ def open_timeline_review(
         session.export_name = chosen_name
         export_btn.config(state="disabled", text="Exporting...")
         status_lbl.config(text=f"Cropping & stitching '{chosen_name}'...")
-        keep_raw = bool(keep_raw_var.get())
-
-        reader.close()
 
         def worker():
             try:
                 def prog(done: int, total: int):
                     win.after(0, lambda: export_btn.config(text=f"Exporting {done}/{total}..."))
 
+                # Always keep raw files while window is open so user can keep editing & re-exporting!
+                # Raw cleanup happens safely in close_window() if exported and keep_raw_var is unchecked.
                 dirs, dig = export_session(
                     cfg,
                     session,
-                    keep_raw_video=keep_raw,
+                    keep_raw_video=True,
                     export_name=chosen_name,
                     exports_root=exports_root,
                     on_progress=prog,
                 )
 
                 def finish_ok():
+                    state["exporting"] = False
+                    if closed_flag["closed"]:
+                        return
                     out_target = dirs[0] if dirs else exports_root
                     final_name = out_target.name if dirs else chosen_name
+                    name_var.set(final_name)
                     try:
                         win.clipboard_clear()
                         win.clipboard_append(final_name)
                     except Exception:
                         pass
-                    status_lbl.config(text=f"Exported '{final_name}' (copied!) -> {out_target}")
+                    refresh_marker_list(keep_selection=True)
+                    export_btn.config(state="normal")
+                    status_lbl.config(
+                        text=f"Exported '{final_name}' (copied!) — you can keep editing & re-export"
+                    )
                     if open_folder_var.get() and out_target.exists():
                         try:
                             os.startfile(str(out_target))  # type: ignore[attr-defined]
@@ -1497,7 +1504,6 @@ def open_timeline_review(
                             on_exported(dirs, dig)
                         except Exception:
                             pass
-                    close_window()
 
                 win.after(0, finish_ok)
             except Exception as exc:
@@ -1523,6 +1529,14 @@ def open_timeline_review(
         session.export_name = sanitize_export_name(name_var.get())
         session.save()
         reader.close()
+        # Deferred raw video cleanup: delete only after the user finishes reviewing & closes the window
+        if session.exported and not bool(keep_raw_var.get()):
+            for raw_p in (session.video_path, session.mic_wav_path):
+                try:
+                    if raw_p.exists():
+                        raw_p.unlink()
+                except OSError as exc:
+                    log.warning("Could not delete raw session file %s: %s", raw_p, exc)
         try:
             win.destroy()
         except Exception:
