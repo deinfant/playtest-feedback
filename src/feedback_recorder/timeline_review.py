@@ -93,7 +93,7 @@ class FastFrameReader:
       dragging the timeline NEVER blocks the Tk UI thread.
     """
 
-    def __init__(self, video_path: Path, max_w: int = 1600, max_h: int = 900, cache_size: int = 96) -> None:
+    def __init__(self, video_path: Path, max_w: int = 1600, max_h: int = 900, cache_size: int = 300) -> None:
         self.video_path = video_path
         self.max_w = max_w
         self.max_h = max_h
@@ -178,14 +178,21 @@ class FastFrameReader:
         except Exception as exc:
             log.debug("Keyframe index build ended: %s", exc)
 
-    def get_instant_preview(self, time_sec: float) -> Optional[Image.Image]:
-        """0.1ms non-blocking lookup: exact cached frame first, else nearest pre-decoded keyframe."""
-        bucket = int(round(time_sec * 10))
+    def get_exact_cached(self, time_sec: float) -> Optional[Image.Image]:
+        """0.1ms lookup of an exact decoded frame (20 Hz bucket resolution)."""
+        bucket = int(round(time_sec * 20))
         with self._lock:
             cached = self._cache.get(bucket)
             if cached is not None:
                 self._cache.move_to_end(bucket)
                 return cached
+        return None
+
+    def get_instant_preview(self, time_sec: float) -> Optional[Image.Image]:
+        """0.1ms non-blocking lookup: exact cached frame first, else nearest pre-decoded keyframe."""
+        exact = self.get_exact_cached(time_sec)
+        if exact is not None:
+            return exact
         with self._kf_lock:
             if not self._keyframes:
                 return None
@@ -323,7 +330,7 @@ class FastFrameReader:
         if self._container is None or self._stream is None:
             return None
         t = max(0.0, min(self.duration_sec if self.duration_sec > 0 else time_sec, time_sec))
-        bucket = int(round(t * 10))
+        bucket = int(round(t * 20))  # 0.05s cache resolution for smooth frame-by-frame drag
 
         with self._lock:
             if use_cache and bucket in self._cache:
@@ -766,20 +773,27 @@ def open_timeline_review(
     def seek_to(t: float, dragging: bool = False) -> None:
         _cancel_drag_refine()
         t = max(0.0, min(total_dur, t))
+        prev_t = state["current_t"]
         state["current_t"] = t
         time_lbl.config(text=f"{_fmt_mmss(t)} / {_fmt_mmss(total_dur)}")
         update_live_caption_for_time(t)
         redraw_timeline()
-        # Show monotonic pre-decoded keyframe filmstrip immediately (< 1ms, zero ping-pong!)
-        instant = reader.get_instant_preview(t)
-        if instant is not None:
-            _apply_preview_image(instant)
+
+        # 1. Exact cached frame -> instant < 0.2ms update
+        exact = reader.get_exact_cached(t)
+        if exact is not None:
+            _apply_preview_image(exact)
+            redraw_strokes()
+            return
+
+        # 2. If jumping far (> 2.5s), show nearest keyframe immediately while exact decodes.
+        #    For normal scrubbing, NEVER flash back to a coarse 1s keyframe — decode exact frames continuously!
+        if abs(t - prev_t) > 2.5 or state["raw_img"] is None:
+            instant = reader.get_instant_preview(t)
+            if instant is not None:
+                _apply_preview_image(instant)
         redraw_strokes()
-        if dragging:
-            # Wait for mouse pause or release before decoding exact inter-frame (kills jitter!)
-            state["drag_refine_after_id"] = win.after(140, lambda: reader.request_async(state["current_t"]))
-        else:
-            reader.request_async(t)
+        reader.request_async(t)
 
     def poll_async_frames() -> None:
         if closed_flag["closed"]:
@@ -793,7 +807,7 @@ def open_timeline_review(
                 update_live_caption_for_time(state["current_t"])
                 _apply_preview_image(img)
                 redraw_timeline()
-            elif not is_play and not state["playing"] and abs(decoded_t - state["current_t"]) <= 0.65:
+            elif not is_play and not state["playing"] and abs(decoded_t - state["current_t"]) <= 2.0:
                 _apply_preview_image(img)
         elif state["playing"] and not reader._play_active:
             # Sequential playback finished at end of video
