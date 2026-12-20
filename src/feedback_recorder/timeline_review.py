@@ -1290,14 +1290,9 @@ def open_timeline_review(
         if dictate_state["busy"]:
             return
         if not dictate_state["recording"]:
-            # Ensure a marker exists at the current playhead so dictated text has a home
-            m = get_selected()
-            if m is None:
-                add_pin_here()
-                m = get_selected()
-            if m is None:
-                return
             stop_playback()
+            # Same rule as drawing/marking: reuse a pin at this frame (<= 0.35s), otherwise create a new pin here
+            m, created_new = _find_or_create_marker_for_draw()
             dictate_state["target_marker_id"] = m.id
             dictate_state["chunks"].clear()
             try:
@@ -1319,7 +1314,8 @@ def open_timeline_review(
                 dictate_state["stream"] = stream
                 stream.start()
                 dictate_btn.config(text="■ Stop Mic", bg="#b91c1c", activebackground="#dc2626", fg="#ffffff")
-                status_lbl.config(text=f"Listening on {dev_name}… click 'Stop Mic' to transcribe")
+                pin_note = f"New pin @ {_fmt_mmss(m.focus_time_sec)} • " if created_new else ""
+                status_lbl.config(text=f"{pin_note}Listening on {dev_name}… click 'Stop Mic' to transcribe")
             except Exception as exc:
                 dictate_state["recording"] = False
                 status_lbl.config(text=f"Mic error: {exc}")
