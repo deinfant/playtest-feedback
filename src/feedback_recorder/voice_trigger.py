@@ -381,6 +381,7 @@ class VoiceTriggerListener:
         self.on_utterance_ready = on_utterance_ready
         self.on_raw_chunk = on_raw_chunk
         self._armed = threading.Event()
+        self._muted = threading.Event()
         self._stop = threading.Event()
         self._audio_q: queue.Queue[np.ndarray] = queue.Queue(maxsize=250)
         self._stream: Optional[sd.InputStream] = None
@@ -391,6 +392,16 @@ class VoiceTriggerListener:
     @property
     def is_armed(self) -> bool:
         return self._armed.is_set()
+
+    @property
+    def is_muted(self) -> bool:
+        return self._muted.is_set()
+
+    def set_muted(self, muted: bool) -> None:
+        if muted:
+            self._muted.set()
+        else:
+            self._muted.clear()
 
     def set_armed(self, armed: bool) -> None:
         if armed:
@@ -438,12 +449,16 @@ class VoiceTriggerListener:
             log.debug("Audio input status: %s", status)
         if not self._armed.is_set():
             return
-        chunk = indata[:, 0].copy()
+        muted = self._muted.is_set()
+        # Keep mic.wav 100% time-aligned with session.mkv by writing silence while muted
+        chunk = np.zeros(len(indata), dtype=np.float32) if muted else indata[:, 0].copy()
         if self.on_raw_chunk is not None:
             try:
                 self.on_raw_chunk(chunk)
             except Exception:
                 pass
+        if muted:
+            return
         try:
             self._audio_q.put_nowait(chunk)
         except queue.Full:

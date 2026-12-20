@@ -1,28 +1,30 @@
 # Playtest Feedback Recorder
 
-Zero-interruption local playtest feedback recorder for Roblox Studio (and any other project).
+Lightweight local playtest recorder + fast timeline reviewer for Roblox Studio (and any other Windows app). No OBS required.
 
 ## How It Works
 
-1. **Start Playtest** (double-click `start_feedback.vbs`, or click **`▶ Playtest`** on the corner pill):
-   - Streams continuous GPU screen capture (`ddagrab` + `h264_nvenc`, ~50 MB RAM flat, crash-safe `.mkv` with **1-second keyframes**, auto CPU fallback on non-NVIDIA PCs — **no OBS needed**) + `mic.wav`.
-   - Corner pill stays tiny: **`● 04:12 (3) | S | Mark | ■ Stop & Review`**.
-2. **Talk naturally (or click `Mark` for exact pinpoint moments):**
-   - No start word required — a live status strip right under the pill shows **`🎙 Listening...` → `✓ "<what it heard>"`** so you always know it registered.
-   - Click **`Mark`** anytime for a split-second manual pinpoint.
-   - Roblox Studio deaths & stop changes also appear as subtle auto-event ticks on the timeline (via `FeedbackBridge.lua`).
-3. **Click `■ Stop & Review` → Fast Resizable Timeline Review:**
-   - Runs a ~1s GPU Whisper pass over `mic.wav` to place **cyan speech commentary spans** directly onto the timeline synced to the footage (alongside your **green manual pins**).
-   - **Zero-lag 60fps dragging:** pre-decodes all 1-second keyframes in the background (`skip_frame="NONKEY"`) for `< 1 ms` scrubbing while dragging, refining to the exact frame asynchronously on release.
-   - **Draggable split panes (zero dead space):** drag the horizontal/vertical dividers to make the video as huge as you want; circles auto-scale with the frame.
-   - **Unique Session Name + One Cropped Clip Export:** edit or keep the auto-generated unique name (e.g. `1218_amber-fox`) and click **`Export 1 Clip`**. All unmarked dead time is **auto-cropped out**, exporting ONE compact `session.mp4` into `exports/<session-name>/` and **auto-copying the session name to your clipboard**!
+1. **Launch idle** (double-click `start_feedback.vbs`, or `start_feedback.bat` for logs):
+   - Boots into **`Ready`** mode (does **not** auto-record while you're still prepping; pass `--armed` to auto-start).
+   - Corner pill stays always-on-top: **`● | S | Ready | ▶ Playtest`**
+     - Click **`●`** (green/grey dot) anytime to **mute / unmute your mic** (shows a red slash when muted; keeps `mic.wav` time-aligned with silence).
+     - **`S`** lights up teal when Roblox Studio's `FeedbackBridge.lua` plugin is connected.
+2. **Record your playtest** (click **`▶ Playtest`**):
+   - Streams continuous GPU screen capture (`ddagrab` + `h264_nvenc`, ~50 MB RAM flat, crash-safe `.mkv` with **1-second keyframes**, automatic CPU fallback on non-NVIDIA PCs) + `mic.wav`.
+   - Talk naturally (optional — a live caption strip shows `🎙 Listening... → ✓ "<text>"`), click **`Mark`** for split-second pins, or stay muted and mark everything after.
+   - Roblox Studio deaths & stop changes also appear as subtle auto-event ticks on the timeline.
+3. **Click `■ Stop & Review` → Fast Timeline Review:**
+   - **Smooth playback & scrubbing:** real-time sequential PyAV playback (**`Space`** or `▶ Play`), continuous exact-frame dragging, **`←`/`→`** or **`,`/`.`** (`<`/`>`) for **1-frame stepping**, and **`Shift+←`/`→`** for **1-second jumps**.
+   - **Circle & dictate directly on frames:** drag on any frame to draw red circles (automatically creates a new pin if you're not on an existing pin — never moves/overwrites old pins), type notes (with `Ctrl+Backspace` word delete), or click **`🎤 Dictate`** (local GPU `faster-whisper` `medium.en`) to speak a note straight into the box.
+   - **Draggable docking:** resize the horizontal/vertical split dividers to make the video as large as you want; circles auto-scale with the frame.
+   - **One auto-cropped clip export:** edit or keep the auto-generated unique name (e.g. `1220_amber-fox`) and click **`Export 1 Clip`**. All unmarked dead time is auto-cropped out into one compact `session.mp4` inside `exports/<name>/`, the name is auto-copied to your clipboard, and the review window **stays open** so you can keep editing & re-exporting (raw `.mkv` cleanup happens only when you close the window).
 4. **Point any AI session to it:**
-   - In any project chat, just say **`/feedback 1218_amber-fox`** (or `/feedback latest`) — works across every project without configuring place-to-folder mappings!
+   - In any project chat, just say **`/feedback 1220_amber-fox`** (or `/feedback latest`).
 
 ## Export Layout (`exports/<session-name>/`)
 
 ```text
-exports/1218_amber-fox/
+exports/1220_amber-fox/
   session.mp4                 ONE auto-cropped POI highlight clip + synced mic audio + MP4 chapters
   note.md                     All POIs in order with exact timestamps, cut markers, game state & frames
   markers.json                Machine-readable POIs + cut map + Roblox state snapshots

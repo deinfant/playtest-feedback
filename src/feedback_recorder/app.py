@@ -119,6 +119,7 @@ class FeedbackApp:
         self.overlay = StatusOverlay(
             cfg.ui,
             on_toggle_armed=self.toggle_session,
+            on_toggle_mute=self.toggle_mic_mute,
             on_mark_click=self.drop_manual_pin,
             on_stop_review_click=self.stop_and_review,
         )
@@ -147,6 +148,7 @@ class FeedbackApp:
         self._last_session: Optional[PlaytestSession] = None
         self._mic_writer: Optional[ContinuousMicWriter] = None
         self._session_started_epoch: float = 0.0
+        self._mic_muted = False
         self._low_ram_paused = False
         self._pending_state: dict = {}
         self._pending_project: Optional[RoutedProject] = None
@@ -271,7 +273,13 @@ class FeedbackApp:
             color = "#6e7681"
 
         if self._tray is not None:
-            tray_state = (color, self._session is not None, self.cfg.audio.start_word_enabled, self.cfg.audio.ignore_during_discord_call)
+            tray_state = (
+                color,
+                self._session is not None,
+                self._mic_muted,
+                self.cfg.audio.start_word_enabled,
+                self.cfg.audio.ignore_during_discord_call,
+            )
             with self._tray_lock:
                 if tray_state != self._last_tray_state:
                     self._last_tray_state = tray_state
@@ -611,6 +619,17 @@ class FeedbackApp:
         self._refresh_visual_state()
         self.overlay.show_toast(f"RAM recovered ({snap.avail_phys_gb:.1f} GB free)", 3.0)
 
+    def toggle_mic_mute(self) -> None:
+        self._mic_muted = not self._mic_muted
+        self.listener.set_muted(self._mic_muted)
+        self.overlay.set_mic_muted(self._mic_muted)
+        if self._mic_muted:
+            self.overlay.set_live_caption("", style="clear")
+            self.overlay.show_toast("Mic MUTED (video still records)", 2.2)
+        else:
+            self.overlay.show_toast("Mic LIVE", 2.0)
+        self._refresh_visual_state()
+
     def _toggle_start_word(self) -> None:
         self.cfg.audio.start_word_enabled = not self.cfg.audio.start_word_enabled
         mode = "ON (say 'note here' / 'note ...')" if self.cfg.audio.start_word_enabled else "OFF (any speech pins)"
@@ -649,6 +668,11 @@ class FeedbackApp:
             pystray.MenuItem("Reopen Last Session Review", _async(self.open_last_session_review)),
             pystray.MenuItem("Bring Overlay Pill to Top", _async(self.overlay.bring_to_top)),
             pystray.Menu.SEPARATOR,
+            pystray.MenuItem(
+                "Mute Microphone",
+                _async(self.toggle_mic_mute),
+                checked=lambda _item: self._mic_muted,
+            ),
             pystray.MenuItem(
                 "Require Start Word ('note here' / 'note ...')",
                 _async(self._toggle_start_word),

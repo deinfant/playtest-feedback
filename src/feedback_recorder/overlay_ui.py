@@ -100,6 +100,7 @@ class StatusOverlay:
         self,
         cfg: UiConfig,
         on_toggle_armed: Optional[Callable[[], None]] = None,
+        on_toggle_mute: Optional[Callable[[], None]] = None,
         on_note_click: Optional[Callable[[], None]] = None,
         on_mark_click: Optional[Callable[[], None]] = None,
         on_circle_last_click: Optional[Callable[[], None]] = None,
@@ -107,6 +108,7 @@ class StatusOverlay:
     ) -> None:
         self.cfg = cfg
         self.on_toggle_armed = on_toggle_armed
+        self.on_toggle_mute = on_toggle_mute
         self.on_note_click = on_note_click
         self.on_mark_click = on_mark_click
         self.on_circle_last_click = on_circle_last_click
@@ -116,6 +118,7 @@ class StatusOverlay:
         self._thread: Optional[threading.Thread] = None
         self._ready = threading.Event()
         self._state = "off"
+        self._mic_muted = False
         self._studio_connected = False
         self._session_active = False
         self._session_timer_text = "Ready"
@@ -136,6 +139,9 @@ class StatusOverlay:
 
     def set_state(self, state: str) -> None:
         self._cmd_q.put(("state", state))
+
+    def set_mic_muted(self, muted: bool) -> None:
+        self._cmd_q.put(("mic_muted", muted))
 
     def set_studio_connected(self, connected: bool) -> None:
         self._cmd_q.put(("studio", connected))
@@ -185,6 +191,7 @@ class StatusOverlay:
         pill_win: Optional[tk.Toplevel] = None
         dot_canvas: Optional[tk.Canvas] = None
         dot_oval = None
+        dot_slash = None
         studio_badge: Optional[tk.Label] = None
         timer_lbl: Optional[tk.Label] = None
         mark_btn: Optional[tk.Button] = None
@@ -218,7 +225,7 @@ class StatusOverlay:
             row = tk.Frame(pill_win, bg="#14171c", padx=6, pady=3)
             row.pack()
 
-            # Status dot (click to Arm / Disarm)
+            # Mic status dot (click to mute / unmute microphone)
             dot_size = max(14, int(self.cfg.dot_size))
             dot_canvas = tk.Canvas(
                 row,
@@ -238,7 +245,20 @@ class StatusOverlay:
                 outline="#0a0c0f",
                 width=1,
             )
-            dot_canvas.bind("<Button-1>", lambda _e: self._fire_async(self.on_toggle_armed))
+            dot_slash = dot_canvas.create_line(
+                3,
+                dot_size + 1,
+                dot_size + 1,
+                3,
+                fill="#ff4757",
+                width=2,
+                capstyle=tk.ROUND,
+                state="hidden",
+            )
+            dot_canvas.bind(
+                "<Button-1>",
+                lambda _e: self._fire_async(self.on_toggle_mute or self.on_toggle_armed),
+            )
 
             # Studio link indicator dot/label
             studio_badge = tk.Label(
@@ -362,7 +382,14 @@ class StatusOverlay:
 
         def apply_dot_color(color: str, outline: str = "#0a0c0f") -> None:
             if dot_canvas and dot_oval is not None:
-                dot_canvas.itemconfig(dot_oval, fill=color, outline=outline)
+                if self._mic_muted and color != STATE_COLORS["filed"]:
+                    dot_canvas.itemconfig(dot_oval, fill="#3f4652", outline="#ff4757")
+                    if dot_slash is not None:
+                        dot_canvas.itemconfig(dot_slash, state="normal")
+                else:
+                    dot_canvas.itemconfig(dot_oval, fill=color, outline=outline)
+                    if dot_slash is not None:
+                        dot_canvas.itemconfig(dot_slash, state="hidden")
 
         def show_toast_now(
             text: str,
@@ -417,6 +444,9 @@ class StatusOverlay:
                             _style_hud_window(pill_win)
                     elif kind == "state":
                         self._state = cmd[1]
+                        apply_dot_color(STATE_COLORS.get(self._state, STATE_COLORS["off"]))
+                    elif kind == "mic_muted":
+                        self._mic_muted = bool(cmd[1])
                         apply_dot_color(STATE_COLORS.get(self._state, STATE_COLORS["off"]))
                     elif kind == "studio":
                         self._studio_connected = bool(cmd[1])
